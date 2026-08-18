@@ -1,0 +1,3030 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Meta広告効果分析ツール</title>
+
+  <!-- CDN ライブラリ -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script>
+    // Babel新バージョンがimport文を生成する自動JSXランタイムをデフォルトにした場合の対策
+    // → React.createElement を使うクラシックランタイムに固定する
+    if (window.Babel && Babel.registerPreset && Babel.availablePlugins && Babel.availablePlugins['transform-react-jsx']) {
+      Babel.registerPreset('react-classic', {
+        plugins: [[Babel.availablePlugins['transform-react-jsx'], {
+          runtime: 'classic',
+          pragma: 'React.createElement',
+          pragmaFrag: 'React.Fragment'
+        }]]
+      });
+    }
+  </script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/PapaParse/5.4.1/papaparse.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.0/chart.umd.min.js"></script>
+
+  <style>
+    body { font-family: 'Helvetica Neue', Arial, 'Hiragino Kaku Gothic ProN', 'Hiragino Sans', Meiryo, sans-serif; background: #f3f4f6; }
+    .th-blue  { background:#1a3d6b; color:#fff; font-weight:600; padding:8px 12px; text-align:center; white-space:nowrap; border:1px solid #163260; font-size:13px; }
+    .th-orange{ background:#e8762e; color:#fff; font-weight:600; padding:8px 12px; text-align:center; white-space:nowrap; border:1px solid #c96325; font-size:13px; }
+    .td-base  { padding:7px 10px; border:1px solid #d1d5db; font-size:13px; white-space:nowrap; }
+    .td-num   { text-align:right; }
+    .td-text  { text-align:left; }
+    .td-ora   { background:#fff3ec; }
+    .tr-tot td{ font-weight:700; background:#e8eeff; border-top:2px solid #1a3d6b; }
+    .drop-zone{ border:2px dashed #9ca3af; border-radius:8px; transition:all .2s; cursor:pointer; }
+    .drop-zone.drag{ border-color:#1a3d6b; background:#eff6ff; }
+    .tbl-wrap { overflow-x:auto; -webkit-overflow-scrolling:touch; }
+    .tab-btn  { padding:8px 20px; font-size:14px; font-weight:600; border-radius:8px 8px 0 0; transition:all .2s; }
+    .tab-btn.active{ background:#fff; color:#1a3d6b; }
+    .tab-btn.inactive{ color:rgba(255,255,255,.7); }
+    .tab-btn.inactive:hover{ color:#fff; }
+    /* Loading */
+    #loading{ position:fixed; inset:0; background:#1a3d6b; display:flex; flex-direction:column; align-items:center; justify-content:center; color:#fff; z-index:9999; }
+    #loading .icon{ font-size:56px; margin-bottom:16px; }
+    #loading .msg{ font-size:18px; font-weight:600; margin-bottom:8px; }
+    #loading .sub{ font-size:13px; opacity:.7; }
+  </style>
+</head>
+<body>
+
+<!-- Loading screen (shown while Babel compiles) -->
+<div id="loading">
+  <div class="icon">📊</div>
+  <div class="msg">Meta広告効果分析ツール</div>
+  <div class="sub" id="loading-sub">読み込み中... (初回のみ数秒かかります)</div>
+</div>
+
+<div id="root"></div>
+
+<script>
+// エラーキャッチ: Babelが失敗した場合にローディング画面にエラーを表示
+window.onerror = function(msg, src, line, col, err) {
+  var sub = document.getElementById('loading-sub');
+  if (sub) {
+    sub.style.color = '#ff6b6b';
+    sub.textContent = '❌ エラー: ' + msg + ' (行' + line + ')';
+  }
+  return false;
+};
+// 20秒タイムアウト
+setTimeout(function() {
+  var loading = document.getElementById('loading');
+  if (loading && loading.style.display !== 'none') {
+    var sub = document.getElementById('loading-sub');
+    if (sub && sub.style.color !== 'rgb(255, 107, 107)') {
+      sub.style.color = '#f59e0b';
+      sub.textContent = '⚠️ 読み込みに時間がかかっています。Cmd+Shift+Rで再読み込みしてみてください。';
+    }
+  }
+}, 20000);
+</script>
+
+<script type="text/babel" data-presets="react-classic">
+/* =====================================================================
+   ユーティリティ・ロジック
+   ===================================================================== */
+const { useState, useCallback, useRef, useEffect, useMemo } = React;
+
+// ── localStorage ──────────────────────────────────────────────────────
+const LS_KEY = 'meta_ads_mappings_v2';
+const loadSaved = () => { try { return JSON.parse(localStorage.getItem(LS_KEY)||'[]'); } catch { return []; } };
+const saveMappings = (m) => { try { localStorage.setItem(LS_KEY, JSON.stringify(m)); } catch{} };
+
+// ── 設定共有バックエンド（方式1・Apps Script Webアプリ） ───────────────
+// 全員で同じ単価・マッピングを共有。localStorageで上書き可（未設定なら既定URL）。
+const DEFAULT_SETTINGS_URL = 'https://script.google.com/macros/s/AKfycbxtu0L8HgDNizSstUCili2-0JYUV4Kj2MAtfUyude1bJvfY0uGUJfBd_Q__GcmskziXWQ/exec';
+const getSettingsUrl = () => { try { return localStorage.getItem('settingsUrl') || DEFAULT_SETTINGS_URL; } catch { return DEFAULT_SETTINGS_URL; } };
+async function fetchSharedSettings() {
+  const url = getSettingsUrl(); if (!url) return null;
+  const res = await fetch(url, { method: 'GET' });
+  return await res.json();
+}
+// text/plain でCORSプリフライトを回避
+async function postSharedSettings(payload) {
+  const url = getSettingsUrl(); if (!url) return null;
+  const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(payload) });
+  return await res.json();
+}
+
+// ── エンコーディング検出 & CSV読み込み ───────────────────────────────
+// UTF-8 マルチバイトシーケンスの妥当性を検証する
+function isValidUtf8(bytes, limit=3000) {
+  let i=0, hasMulti=false;
+  while (i < Math.min(bytes.length, limit)) {
+    const b = bytes[i];
+    if (b < 0x80) { i++; continue; } // ASCII
+    let seqLen = 0;
+    if (b >= 0xC2 && b <= 0xDF) seqLen = 2;
+    else if (b >= 0xE0 && b <= 0xEF) seqLen = 3;
+    else if (b >= 0xF0 && b <= 0xF4) seqLen = 4;
+    else return false; // 無効なリードバイト → Shift-JIS確定
+    if (i + seqLen > bytes.length) break;
+    for (let j=1; j<seqLen; j++) {
+      if ((bytes[i+j] & 0xC0) !== 0x80) return false; // 継続バイト不正
+    }
+    hasMulti = true;
+    i += seqLen;
+  }
+  return hasMulti; // マルチバイトが含まれ全て正常 → UTF-8
+}
+
+async function readCsvFile(file) {
+  // Step1: バイト列取得
+  const buffer = await file.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+
+  // Step2: エンコーディング判定（先頭3000バイトのみチェックで高速化）
+  let encoding = 'shift-jis';
+  if (bytes[0]===0xEF && bytes[1]===0xBB && bytes[2]===0xBF) {
+    encoding = 'UTF-8';
+  } else if (isValidUtf8(bytes)) {
+    encoding = 'UTF-8';
+  }
+
+  // Step3: UIを更新させるためイベントループに一度処理を戻す（大容量ファイルでのUI固まり防止）
+  await new Promise(r => setTimeout(r, 0));
+
+  // Step4: デコード
+  const text = new TextDecoder(encoding).decode(buffer);
+
+  // Step5: CSVパース（chunkはFileオブジェクト専用のため文字列には使えない。通常パース）
+  return new Promise((res, rej) => {
+    Papa.parse(text, {
+      header: true,
+      skipEmptyLines: true,
+      complete: r => res({data: r.data, headers: r.meta.fields || [], encoding}),
+      error: rej,
+    });
+  });
+}
+
+// ── 列名パターン ──────────────────────────────────────────────────────
+const META_PAT = {
+  date:         ['レポート開始日','レポート終了日','日付','Date','Day'],
+  adSpend:      ['消化金額 (JPY)','消化金額(JPY)','消化金額','Amount spent (JPY)','Amount spent','Spend','広告費'],
+  gender:       ['性別','Gender','gender'],
+  campaignName: ['キャンペーン名','Campaign name','Campaign Name'],
+  campaignId:   ['キャンペーンID','Campaign ID','campaign_id','キャンペーン ID'],
+  adSetName:    ['広告セット名','Ad set name'],
+  adName:       ['広告名','Ad name'],
+  delivery:     ['キャンペーンの配信','広告セットの配信','配信','Delivery','Campaign Delivery','Ad set delivery'],
+};
+const STORE_PAT = {
+  storeName:         ['店舗名'],
+  reservationDate:   ['予約日時'],       // 重複除去キーに使用
+  registrationDate:  ['予約登録日時'],   // 集計期間フィルタに使用
+  status:            ['状態'],
+  customerName:      ['顧客名'],
+  gender:            ['性別'],
+  menuName:          ['予約メニュー'],
+  reservationAmount: ['予約金額'],       // 参照のみ（未使用）
+  billingAmount:     ['請求金額'],       // 売上・ROAS計算に使用
+  urlQueryParams:    ['URLクエリパラメータ'],
+};
+
+function detectColMap(headers, patterns) {
+  const map = {};
+  for (const [field, cands] of Object.entries(patterns)) {
+    for (const c of cands) {
+      const found = headers.find(h=>h&&h.trim().toLowerCase()===c.trim().toLowerCase());
+      if (found) { map[field]=found; break; }
+    }
+  }
+  return map;
+}
+
+// ── パース ───────────────────────────────────────────────────────────
+function parseAmt(v){ if(!v&&v!==0) return 0; const n=parseFloat(String(v).replace(/[¥,￥\s]/g,'')); return isNaN(n)?0:n; }
+function parseDate(v){
+  if(!v) return null;
+  const s=String(v).trim();
+  let d=new Date(s); if(!isNaN(d)) return d;
+  const m=s.match(/(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/);
+  if(m){ d=new Date(+m[1],+m[2]-1,+m[3],+(m[4]||0),+(m[5]||0),+(m[6]||0)); if(!isNaN(d)) return d; }
+  return null;
+}
+function parseUtm(s){
+  if(!s) return {};
+  const r={};
+  const q=s.indexOf('?')>=0?s.slice(s.indexOf('?')+1):s;
+  for(const part of q.split('&')){
+    const [k,v]=part.split('=');
+    try{ if(k) r[decodeURIComponent(k.trim())]=v?decodeURIComponent(v.replace(/\+/g,' ')).trim():''; }catch(e){}
+  }
+  return r;
+}
+function parseMetaRows(raw,cm){
+  return raw.map(r=>({
+    date:        parseDate(r[cm.date]),
+    campaignName:(r[cm.campaignName]||'').trim(),
+    campaignId:  (r[cm.campaignId]||'').trim(),
+    gender:      (r[cm.gender]||'').trim(),
+    adSpend:     parseAmt(r[cm.adSpend]),
+    delivery:    (r[cm.delivery]||'').trim().toLowerCase(),  // active / inactive
+  }));
+}
+
+// 停止判定（当月のみ）: メニューごとに {stopped, stopDate} を返す。
+// ルール: メニューを構成するキャンペーンに active が1つも無く、inactive があれば停止。
+//        停止日 = そのメニューの全キャンペーンで「消化金額>0の最終日」(基準日=endDate以前) の最大。
+function computeStopInfo(metaRows, mappings, endDate){
+  let end=null;
+  if(endDate){ end=new Date(endDate+'T00:00:00'); end.setHours(23,59,59,999); }
+  const campLastActive={}, campDelivery={};
+  for(const r of metaRows){
+    const k=r.campaignId||r.campaignName; if(!k) continue;
+    if(r.delivery) campDelivery[k]=r.delivery;
+    if(r.date && (!end||r.date<=end) && r.adSpend>0){
+      if(!campLastActive[k] || r.date>campLastActive[k]) campLastActive[k]=r.date;
+    }
+  }
+  const hasActive={}, hasInactive={}, stopDate={};
+  for(const mp of mappings){
+    if(!mp.menuName) continue;
+    const k=mp.campaignId||mp.campaignName;
+    const d=campDelivery[k];
+    if(d==='active') hasActive[mp.menuName]=true;
+    else if(d==='inactive'){
+      hasInactive[mp.menuName]=true;
+      const la=campLastActive[k];
+      if(la && (!stopDate[mp.menuName]||la>stopDate[mp.menuName])) stopDate[mp.menuName]=la;
+    }
+  }
+  const out={};
+  for(const mn of Object.keys(hasInactive)){
+    if(!hasActive[mn]) out[mn]={stopped:true, stopDate:stopDate[mn]||null};
+  }
+  return out;
+}
+function parseStoreRows(raw,cm){
+  return raw.map(r=>{
+    const utm=parseUtm(r[cm.urlQueryParams]||'');
+    return {
+      storeName:         (r[cm.storeName]||'').trim(),
+      reservationDate:   parseDate(r[cm.reservationDate]),   // 重複除去キー用
+      registrationDate:  parseDate(r[cm.registrationDate]),  // 期間集計フィルタ用
+      status:            (r[cm.status]||'').trim(),
+      customerName:      (r[cm.customerName]||'').trim(),
+      gender:            (r[cm.gender]||'').trim(),
+      menuName:          (r[cm.menuName]||'').trim(),
+      reservationAmount: parseAmt(r[cm.reservationAmount]),  // 参照のみ
+      billingAmount:     parseAmt(r[cm.billingAmount]),      // 売上計算に使用
+      utmCampaign:       (utm['utm_campaign']||'').trim(),
+    };
+  });
+}
+
+// ── キャンペーン自動紐づけ ───────────────────────────────────────────
+const STORE_KW = [
+  {kw:'渋谷',pats:['渋谷']},{kw:'梅田',pats:['梅田']},{kw:'三宮',pats:['三宮','神戸']},
+  {kw:'熊本',pats:['熊本']},{kw:'新宿',pats:['新宿']},{kw:'池袋',pats:['池袋']},
+  {kw:'心斎橋',pats:['心斎橋']},{kw:'難波',pats:['難波']},
+];
+const MENU_KW = ['肩甲骨','ブライダル','首こり','首肩こり','頭痛','腰痛','骨盤','産後','猫背','自律神経','四・五十肩','四五十肩','五十肩'];
+// ※「整体」は多くのメニューに含まれ誤マッチするため除外
+
+// キャンペーン名から価格数値を抽出
+// 優先: 「_1,980円」「_980円」のように円が付く数値（「以上」は除外）
+// 次善: 「_2,200（」「_500（」のように（の前の数値
+// 次善: 「_980」のように末尾の数値
+// 「2605」のようなキャンペーン日付コードは除外
+function extractCampaignPrice(cn) {
+  const BAD = new Set(['2605','2604','2603','2602','2601','2512','2511']);
+  const matches = [...cn.matchAll(/_(\d[\d,]*)(?:円(?!以上)|[（\s]|$)/g)];
+  const prices = matches
+    .map(m => m[1].replace(/,/g,''))
+    .filter(p => !BAD.has(p) && +p >= 100 && +p <= 100000);
+  return prices.length > 0 ? prices[prices.length - 1] : null;
+}
+// メニュー名に含まれる価格を全て抽出（例: "お試し1,980円体験" → ["1980"]）
+function menuPrices(mn) {
+  const re=/(\d[\d,]*)円/g; const result=[]; let m;
+  while((m=re.exec(mn))!==null) result.push(m[1].replace(/,/g,''));
+  return result;
+}
+
+// キャンペーン名の店舗キーワード（三宮/渋谷/梅田/熊本）から実店舗名を引く。不一致なら''。
+function storeFromCampaign(cn, storeList){
+  if(!cn) return '';
+  for(const {kw,pats} of STORE_KW){
+    if(pats.some(p=>cn.includes(p))){
+      const s=storeList.find(x=>x.includes(kw));
+      if(s) return s;
+    }
+  }
+  return '';
+}
+
+function autoMap(metaRows, storeRows, saved=[]) {
+  const menuList  = [...new Set(storeRows.map(r=>r.menuName).filter(Boolean))];
+  const storeList = [...new Set(storeRows.map(r=>r.storeName).filter(Boolean))];
+  const savedByName = Object.fromEntries(saved.map(m=>[m.campaignName,m]));
+  const seen = {};
+  const maps = [];
+  for (const row of metaRows) {
+    const {campaignName:cn, campaignId:cid} = row;
+    if (!cn || seen[cn]) continue;
+    seen[cn]=true;
+    if (savedByName[cn]) { maps.push({...savedByName[cn],confidence:'manual'}); continue; }
+    if (cid) {
+      const matched = storeRows.filter(r=>r.utmCampaign===cid);
+      if (matched.length>0) {
+        const menus=[...new Set(matched.map(r=>r.menuName))].filter(Boolean);
+        const stores=[...new Set(matched.map(r=>r.storeName))].filter(Boolean);
+        maps.push({campaignName:cn,campaignId:cid,storeName:stores[0]||'',menuName:menus[0]||'',confidence:'id'});
+        continue;
+      }
+    }
+    let ms=storeFromCampaign(cn, storeList), mm='';
+    const price = extractCampaignPrice(cn);
+    for (const kw of MENU_KW) {
+      if (!cn.includes(kw)) continue;
+      const kwMenus = menuList.filter(x=>x.includes(kw));
+      if (!kwMenus.length) continue;
+      if (kwMenus.length===1) { mm=kwMenus[0]; break; }
+      // 価格で絞り込む
+      if (price) {
+        const priceMatch = kwMenus.find(x=>menuPrices(x).includes(price));
+        mm = priceMatch || kwMenus[0];
+      } else {
+        mm = kwMenus[0];
+      }
+      break;
+    }
+    maps.push({campaignName:cn,campaignId:cid||'',storeName:ms,menuName:mm,confidence:(ms||mm)?'keyword':'unknown'});
+  }
+  // 店舗名が空の行だけ、キャンペーン名から自動補完（案2）。設定済みは触らない。
+  for(const m of maps){
+    if(!m.storeName){
+      const s=storeFromCampaign(m.campaignName, storeList);
+      if(s) m.storeName=s;
+    }
+  }
+  return maps;
+}
+
+// ── 重複除去（同一顧客×同一日時×同一メニューは退店>予約>キャンセルで1件に絞る）
+const STATUS_PRI = {'退店':0,'予約':1,'キャンセル':2};
+function deduplicateRows(rows) {
+  const groups = {};
+  for (const r of rows) {
+    const key = `${r.storeName}||${r.customerName}||${r.reservationDate?.getTime()}||${r.menuName}`;
+    if (!groups[key]) groups[key]=[];
+    groups[key].push(r);
+  }
+  const result=[];
+  for (const grp of Object.values(groups)) {
+    if (grp.length===1) { result.push(grp[0]); continue; }
+    grp.sort((a,b)=>(STATUS_PRI[a.status]??9)-(STATUS_PRI[b.status]??9));
+    result.push(grp[0]);
+  }
+  return result;
+}
+
+// ── 集計 ─────────────────────────────────────────────────────────────
+function metrics(rows, avgUnitPriceOverride=null) {
+  const reservations = rows.length;
+  const visits  = rows.filter(r=>r.status==='退店').length;
+  const cancels = rows.filter(r=>r.status==='キャンセル').length;
+  const noShows = rows.filter(r=>r.status==='予約').length;
+  // 売上 = 退店 + キャンセルの請求金額合計
+  const sales = rows
+    .filter(r=>r.status==='退店'||r.status==='キャンセル')
+    .reduce((s,r)=>s+r.billingAmount, 0);
+
+  // 見込み売上 = 売上 + 未来店 × 来店率 × 平均客単価
+  // 平均客単価は過去3ヶ月の実績値（avgUnitPriceOverride）を優先、なければ当期間の売上÷来店数
+  let expectedSales;
+  if (visits > 0) {
+    const visitRate    = (visits+cancels) > 0 ? visits / (visits+cancels) : 0;
+    const avgUnitPrice = avgUnitPriceOverride != null ? avgUnitPriceOverride : sales / visits;
+    expectedSales = sales + noShows * visitRate * avgUnitPrice;
+  } else {
+    expectedSales = sales;
+  }
+
+  return {reservations,visits,cancels,noShows,sales,expectedSales};
+}
+// 性別行：広告費はMetaデータをそのまま表示。CPA・ROASは'-'（混在のため計算しない）
+function makeGenderRow(gender, rows, genderAdSpend=0) {
+  const m = metrics(rows);
+  return {
+    gender,
+    adSpend: genderAdSpend > 0 ? genderAdSpend : null, // Metaの性別別広告費をそのまま表示
+    cpa: null, roas: null, expectedRoas: null,          // 計算は不正確になるため非表示
+    reservations: m.reservations,
+    visits:    m.visits,
+    visitRate: (m.visits+m.cancels)>0 ? m.visits/(m.visits+m.cancels) : null,
+    cancels:   m.cancels,
+    cancelRate:(m.visits+m.cancels)>0 ? m.cancels/(m.visits+m.cancels) : null,
+    noShows:   m.noShows,
+    sales:     m.sales,
+    expectedSales: m.expectedSales,
+  };
+}
+
+const stripBkt   = s => s ? s.replace(/^【[^】]*】\s*/, '') : s;
+const stripBrand = s => s ? s.replace(/^美容整体LUNOA\s*/, '') : s;
+
+function makeRow(menu,store,rows,spend,genderSpend={},avgUP={}) {
+  const strippedMenu = stripBkt(menu);
+  const unitPrice = avgUP[`${store}|||${menu}`]
+    ?? avgUP[`${store}|||${strippedMenu}`]
+    ?? avgUP[`|||${menu}`]
+    ?? avgUP[`|||${strippedMenu}`]
+    ?? null;
+  const m=metrics(rows, unitPrice);
+
+  // 性別内訳は一旦無効化
+  const genderBreakdown = [];
+
+  return {
+    menu: stripBkt(menu), storeName:stripBrand(store), adSpend:spend,
+    reservations:m.reservations,
+    cpa:           spend>0&&m.reservations>0 ? spend/m.reservations : null,
+    visits:m.visits,
+    visitRate:     (m.visits+m.cancels)>0 ? m.visits/(m.visits+m.cancels) : null,
+    cancels:m.cancels,
+    cancelRate:    (m.visits+m.cancels)>0 ? m.cancels/(m.visits+m.cancels) : null,
+    noShows:m.noShows,
+    sales:m.sales,
+    roas:          spend>0&&m.sales>0 ? m.sales/spend*100 : null,
+    expectedSales: m.expectedSales,
+    expectedRoas:  spend>0&&m.expectedSales>0 ? m.expectedSales/spend*100 : null,
+    genderBreakdown,
+    avgUPValue: unitPrice,
+  };
+}
+function aggregate(metaRows, storeRows, mappings, {startDate,endDate}, extAvgUP={}) {
+  // Step0: 重複除去（退店優先）
+  const deduped = deduplicateRows(storeRows);
+  const dedupedCount = storeRows.length - deduped.length;
+
+  // 集計期間フィルタ：予約登録日時を基準（広告で予約が発生した日）
+  // ※ 予約登録日時がない行は予約日時で代替
+  const filtered = deduped.filter(r=>{
+    const d = r.registrationDate || r.reservationDate;
+    if(!d) return false;
+    // 'T00:00:00' を付けてローカル時刻として解釈（UTC扱いによる日本時間ズレを防ぐ）
+    if(startDate&&d<new Date(startDate+'T00:00:00')) return false;
+    if(endDate){ const e=new Date(endDate+'T00:00:00'); e.setHours(23,59,59,999); if(d>e) return false; }
+    return true;
+  });
+  // spend lookup — 集計期間に該当する行だけ合算（日別CSVでも期間合計CSVでも対応）
+  const pStart = startDate ? new Date(startDate+'T00:00:00') : null;
+  const pEnd   = endDate   ? (()=>{ const e=new Date(endDate+'T00:00:00'); e.setHours(23,59,59,999); return e; })() : null;
+  const spendPerCamp={}, spendPerCampGender={}; // camp→total, camp→{gender→spend}
+  for(const r of metaRows){
+    const k=r.campaignId||r.campaignName; if(!k) continue;
+    if(r.date){
+      if(pStart && r.date < pStart) continue;
+      if(pEnd   && r.date > pEnd)   continue;
+    }
+    spendPerCamp[k]=(spendPerCamp[k]||0)+r.adSpend;
+    if(r.gender){ // 性別列がある場合のみ（英語→日本語に統一）
+      const gJa = r.gender==='male'?'男性':r.gender==='female'?'女性':r.gender==='unknown'?'不明':r.gender;
+      if(!spendPerCampGender[k]) spendPerCampGender[k]={};
+      spendPerCampGender[k][gJa]=(spendPerCampGender[k][gJa]||0)+r.adSpend;
+    }
+  }
+  const hasMetaGender = Object.keys(spendPerCampGender).length > 0;
+  const byMenu={}, byMenuGender={}, byStoreMenu={}, byStoreMenuGender={};
+  for(const mp of mappings) {
+    const k=mp.campaignId||mp.campaignName;
+    const sp=spendPerCamp[k]||0; if(!sp) continue;
+    if(mp.menuName){
+      byMenu[mp.menuName]=(byMenu[mp.menuName]||0)+sp;
+      // 性別別広告費の集計
+      if(hasMetaGender && spendPerCampGender[k]){
+        if(!byMenuGender[mp.menuName]) byMenuGender[mp.menuName]={};
+        for(const [g,gs] of Object.entries(spendPerCampGender[k])){
+          byMenuGender[mp.menuName][g]=(byMenuGender[mp.menuName][g]||0)+gs;
+        }
+      }
+    }
+    if(mp.storeName&&mp.menuName){
+      const sk=`${mp.storeName}|||${mp.menuName}`;
+      byStoreMenu[sk]=(byStoreMenu[sk]||0)+sp;
+      if(hasMetaGender && spendPerCampGender[k]){
+        if(!byStoreMenuGender[sk]) byStoreMenuGender[sk]={};
+        for(const [g,gs] of Object.entries(spendPerCampGender[k])){
+          byStoreMenuGender[sk][g]=(byStoreMenuGender[sk][g]||0)+gs;
+        }
+      }
+    }
+  }
+  // 広告費があるメニューのセット（このperiodでspend>0のもの）
+  // Meta広告CSVなし・広告費なしの場合は何も表示しない
+  const mappedMenus = new Set(Object.keys(byMenu)); // 広告費 > 0 のメニューのみ
+
+  // group all-store by menu（広告費があるメニューのみ）
+  const mg={};
+  for(const r of filtered){
+    const k=r.menuName||'（不明）';
+    if(!mappedMenus.has(k)) continue; // 広告費のないメニューは常に除外
+    (mg[k]=mg[k]||[]).push(r);
+  }
+  // byMenu を唯一のキーソースにして1エントリ=1行（重複ゼロ）
+  const allRows = Object.entries(byMenu).map(([menuName, spend]) => {
+    return makeRow(menuName, '', mg[menuName]||[], spend, byMenuGender[menuName]||{}, extAvgUP);
+  }).sort((a,b)=>b.adSpend-a.adSpend||b.reservations-a.reservations);
+
+  // group store×menu（同様に広告費のあるメニューのみ）
+  const smg={};
+  for(const r of filtered){
+    const mn = r.menuName||'（不明）';
+    if(!mappedMenus.has(mn)) continue; // 広告費のないメニューは常に除外
+    const k=`${r.storeName}|||${mn}`;
+    if(!smg[k]) smg[k]={sn:r.storeName,mn,rows:[]};
+    smg[k].rows.push(r);
+  }
+  // byStoreMenu を唯一のキーソースにして1エントリ=1行（重複ゼロ）
+  // smg はデータ行のルックアップ用に使う
+  const storeRows2 = Object.entries(byStoreMenu).map(([sk, spend]) => {
+    const [sn, mn] = sk.split('|||');
+    const g = smg[sk]; // smg key と byStoreMenu key は同一ソース（store CSV）なので一致
+    return makeRow(mn, sn, g ? g.rows : [], spend, byStoreMenuGender[sk]||{}, extAvgUP);
+  }).sort((a,b)=>storeOrderKey(a.storeName||'')-storeOrderKey(b.storeName||'')||b.adSpend-a.adSpend);
+
+  return {allRows, storeRows:storeRows2, filtered, dedupedCount};
+}
+function totals(rows) {
+  const t={menu:'合計',storeName:'',adSpend:0,reservations:0,visits:0,cancels:0,noShows:0,sales:0,expectedSales:0};
+  for(const r of rows){ t.adSpend+=r.adSpend; t.reservations+=r.reservations; t.visits+=r.visits; t.cancels+=r.cancels; t.noShows+=r.noShows; t.sales+=r.sales; t.expectedSales+=r.expectedSales; }
+  t.cpa=t.adSpend>0&&t.reservations>0?t.adSpend/t.reservations:null;
+  t.visitRate=(t.visits+t.cancels)>0?t.visits/(t.visits+t.cancels):null;
+  t.cancelRate=(t.visits+t.cancels)>0?t.cancels/(t.visits+t.cancels):null;
+  t.roas=t.adSpend>0&&t.sales>0?t.sales/t.adSpend*100:null;
+  t.expectedRoas=t.adSpend>0&&t.expectedSales>0?t.expectedSales/t.adSpend*100:null;
+  return t;
+}
+
+// ── 店舗表示順 ───────────────────────────────────────────────────────
+// 渋谷→梅田→三宮→熊本 の固定順、それ以外はアルファベット順
+const STORE_ORDER = ['渋谷','梅田','三宮','神戸','熊本'];
+function storeOrderKey(name) {
+  const idx = STORE_ORDER.findIndex(kw => name.includes(kw));
+  return idx >= 0 ? idx : STORE_ORDER.length;
+}
+function sortStores(names) {
+  return [...names].sort((a,b)=>{
+    const da=storeOrderKey(a), db=storeOrderKey(b);
+    return da!==db ? da-db : a.localeCompare(b,'ja');
+  });
+}
+
+// ── フォーマット ──────────────────────────────────────────────────────
+const fmtY  = v => v==null?'-':'¥'+Math.round(v).toLocaleString('ja-JP');
+const fmtN  = v => v==null?'-':v.toLocaleString('ja-JP');
+const fmtP  = v => v==null?'-':(v*100).toFixed(1)+'%';
+const fmtR  = v => v==null?'-':v.toFixed(1)+'%';
+
+// ── Excel 出力 (ExcelJS) ─────────────────────────────────────────────
+// 列定義: [header, key, isOrange, colType, width]
+const XL_COLS = [
+  ['メニュー',     'menu',         false, 'menu',     32],
+  ['広告費',       'adSpend',      false, 'currency', 13],
+  ['予約数',       'reservations', false, 'int',       9],
+  ['CPA(予約)',    'cpa',          false, 'currency', 13],
+  ['来店数',       'visits',       true,  'int',       9],
+  ['来店率',       'visitRate',    true,  'pct',      10],
+  ['キャンセル',   'cancels',      true,  'int',      11],
+  ['キャンセル率', 'cancelRate',   true,  'pct',      13],
+  ['未来店',       'noShows',      true,  'int',       9],
+  ['売上',         'sales',        false, 'currency', 13],
+  ['ROAS',         'roas',         false, 'roas',     10],
+  ['見込み売上',   'expectedSales',false, 'currency', 13],
+  ['見込みROAS',   'expectedRoas', false, 'roas',     12],
+  ['備考',         'note',         false, 'menu',     20],
+];
+
+const EJ_BORDER = {
+  top:    {style:'thin', color:{argb:'FFC8CDD8'}},
+  bottom: {style:'thin', color:{argb:'FFC8CDD8'}},
+  left:   {style:'thin', color:{argb:'FFC8CDD8'}},
+  right:  {style:'thin', color:{argb:'FFC8CDD8'}},
+};
+const ejFill = argb => ({type:'pattern', pattern:'solid', fgColor:{argb}});
+
+function ejNumFmt(type) {
+  if (type==='currency') return '¥#,##0';
+  if (type==='int')      return '#,##0';
+  if (type==='pct')      return '0.0%';
+  if (type==='roas')     return '0.0%';   // 0.0% → Excelが×100して163.6%表示
+  return null;
+}
+
+function ejApplyCell(cell, v, type, orange, isHeader, isTotal, isBg) {
+  // 値とフォーマット
+  if (v !== null && v !== undefined && v !== '') {
+    cell.value = v;
+    const fmt = ejNumFmt(type);
+    if (fmt && typeof v === 'number') cell.numFmt = fmt;
+  }
+  cell.border = EJ_BORDER;
+  cell.alignment = {horizontal: type==='menu'?'left':'right', vertical:'middle'};
+
+  if (isHeader) {
+    cell.fill = ejFill(orange ? 'FFE8762E' : 'FF1A3D6B');
+    cell.font = {color:{argb:'FFFFFFFF'}, bold:true, size:11};
+    cell.alignment = {horizontal:'center', vertical:'middle'};
+  } else if (isTotal) {
+    cell.fill = ejFill('FFE8EEFF');
+    cell.font = {bold:true};
+  } else if (orange) {
+    cell.fill = ejFill('FFFFF3EC');
+  } else if (isBg) {
+    cell.fill = ejFill('FFF8F9FF');
+  }
+}
+
+// 1期間分のブロック（期間ラベル+ヘッダー+データ+合計）をシートに追記
+// 計算式カラムのキー（Excel数式で出力する列）
+const FORMULA_KEYS = new Set(['cpa','visitRate','cancelRate','roas','expectedSales','expectedRoas']);
+// 入力値カラムのキー（青テキスト・ハードコード）
+const INPUT_KEYS   = new Set(['adSpend','reservations','visits','cancels','noShows','sales']);
+
+// セルに数値書式と色を適用（入力=青, 数式=黒）
+function ejStyleCell(cell, type, isInput, orange=false, isTotal=false, isBg=false) {
+  const fmt = ejNumFmt(type);
+  if(fmt) cell.numFmt = fmt;
+  cell.border = EJ_BORDER;
+  cell.alignment = {horizontal: type==='menu'?'left':'right', vertical:'middle'};
+  const color = isTotal ? 'FF000000' : isInput ? 'FF0000FF' : 'FF000000'; // 青=入力 黒=数式
+  if(isTotal) {
+    cell.fill = ejFill('FFE8EEFF');
+    cell.font = {bold:true, size:11, color:{argb:'FF000000'}};
+  } else if(isBg) {
+    cell.fill = ejFill(orange ? 'FFFFEEE4' : 'FFEEF2FF');
+    cell.font = {size:11, bold:true, color:{argb:color}};
+  } else if(orange) {
+    cell.fill = ejFill('FFFFF3EC');
+    cell.font = {size:11, bold:true, color:{argb:color}};
+  } else {
+    cell.font = {size:11, bold:true, color:{argb:color}};
+  }
+}
+
+// 行番号rに対して計算式をセットする（IFERROR戻り値は0で統一 → XML安全）
+// avgUPValue: アプリで設定した平均客単価（null の場合は J/E で計算）
+function ejSetFormulas(row, r, avgUPValue=null) {
+  // D=CPA: =IFERROR(B/C,0)
+  row.getCell(4).value  = {formula:`IFERROR(B${r}/C${r},0)`,result:0};
+  // F=来店率: =IFERROR(E/(E+G),0)
+  row.getCell(6).value  = {formula:`IFERROR(E${r}/(E${r}+G${r}),0)`,result:0};
+  // H=キャンセル率: =IFERROR(G/(E+G),0)
+  row.getCell(8).value  = {formula:`IFERROR(G${r}/(E${r}+G${r}),0)`,result:0};
+  // K=ROAS: =IFERROR(J/B,0)
+  row.getCell(11).value = {formula:`IFERROR(J${r}/B${r},0)`,result:0};
+  // L=見込み売上: avgUPValue設定済みなら固定値、未設定はJ/E（当期間の平均客単価）
+  const avgUPExpr = avgUPValue != null ? Math.round(avgUPValue) : `J${r}/E${r}`;
+  row.getCell(12).value = {formula:`IFERROR(J${r}+I${r}*F${r}*(${avgUPExpr}),J${r})`,result:0};
+  // M=見込みROAS: =IFERROR(L/B,0)
+  row.getCell(13).value = {formula:`IFERROR(L${r}/B${r},0)`,result:0};
+}
+
+// 性別行用（広告費なし → CPA/ROAS は数式セットしない）
+function ejSetGenderFormulas(row, r) {
+  row.getCell(6).value  = {formula:`IFERROR(E${r}/(E${r}+G${r}),0)`,result:0};
+  row.getCell(8).value  = {formula:`IFERROR(G${r}/(E${r}+G${r}),0)`,result:0};
+  row.getCell(12).value = {formula:`IFERROR(J${r}+I${r}*F${r}*(J${r}/E${r}),J${r})`,result:0};
+}
+
+function addEjBlock(ws, rows, periodStr) {
+  // 期間ラベル行
+  const pr = ws.addRow(XL_COLS.map((_,i)=>i===0?periodStr:null));
+  pr.height = 20;
+  XL_COLS.forEach(([,,orange],i)=>{
+    const c=pr.getCell(i+1);
+    c.fill=ejFill(orange?'FFE8762E':'FF1A3D6B');
+    c.font={color:{argb:'FFFFFFFF'},bold:i===0,size:12};
+    c.alignment={horizontal:i===0?'left':'center',vertical:'middle'};
+    c.border=EJ_BORDER;
+  });
+
+  // ヘッダー行
+  const hr = ws.addRow(XL_COLS.map(([hdr])=>hdr));
+  hr.height = 20;
+  XL_COLS.forEach(([,,orange],i)=>{
+    ejApplyCell(hr.getCell(i+1), null, 'menu', orange, true, false, false);
+    hr.getCell(i+1).value = XL_COLS[i][0];
+  });
+  // 見込みROAS（列13=M）にコメントで計算式を記載
+  hr.getCell(13).note = [
+    '【見込みROAS の計算式】',
+    '',
+    '見込みROAS = 見込み売上 ÷ 広告費',
+    '',
+    '見込み売上 = 売上 + 未来店 × 来店率 × 平均客単価',
+    '  ・平均客単価 = アプリ設定値（未設定時: 売上÷来店数）',
+    '  ・来店率 = 来店数 ÷（来店数 + キャンセル数）',
+    '',
+    'Excel式（設定値あり）: =IFERROR(J+I*F*[設定値], J)',
+    'Excel式（設定値なし）: =IFERROR(J+I*F*(J/E), J)',
+    '  J=売上  I=未来店  F=来店率  E=来店数',
+  ].join('\n');
+
+  const mainRowNums = []; // 合計SUM用に主行番号を記録（性別サブ行は含まない）
+  let totalRowNumber = null; // 合計行の行番号（全店舗合計シートの参照先）
+
+  // データ行
+  rows.forEach((row, ri)=>{
+    // 入力値のみセット（数式列はnull → 後からformulaセット）
+    const inputVals = XL_COLS.map(([,key])=>
+      FORMULA_KEYS.has(key) ? null : (row[key]??null)
+    );
+    const dr = ws.addRow(inputVals);
+    const r  = dr.number;
+    mainRowNums.push(r);
+    dr.height = 18;
+
+    // 入力列のスタイル
+    XL_COLS.forEach(([,key,orange,type],i)=>{
+      ejStyleCell(dr.getCell(i+1), type, INPUT_KEYS.has(key), orange, false, ri%2===1);
+    });
+
+    // 計算式をセット（黒）
+    ejSetFormulas(dr, r, row.avgUPValue ?? null);
+    // 計算式列にも書式を適用
+    [[4,'currency'],[6,'pct'],[8,'pct'],[11,'roas'],[12,'currency'],[13,'roas']].forEach(([ci,type])=>{
+      const fmt = ejNumFmt(type);
+      if(fmt) dr.getCell(ci).numFmt = fmt;
+    });
+
+    // 性別内訳行は一旦無効化
+  });
+
+  // 合計行：入力列はSUM数式、計算列はIFERROR数式
+  if(rows.length > 0) {
+    const tr   = ws.addRow(['合計']);
+    const t    = tr.number;
+    totalRowNumber = t; // ← 合計行番号を記録
+    tr.height  = 20;
+
+    // 入力列 → SUM of main rows（性別行ダブルカウント防止）
+    // 行番号が連番なら範囲形式 SUM(B4:B6)、飛び番なら個別参照 SUM(B4,B7,...) を使う
+    const isConsec = mainRowNums.length > 0 &&
+      mainRowNums.every((n, i) => i === 0 || n === mainRowNums[i-1] + 1);
+    const mainRef = col => isConsec
+      ? `${col}${mainRowNums[0]}:${col}${mainRowNums[mainRowNums.length-1]}`
+      : mainRowNums.map(n=>`${col}${n}`).join(',');
+    [{ci:2,c:'B',fmt:ejNumFmt('currency')},
+     {ci:3,c:'C',fmt:ejNumFmt('int')},
+     {ci:5,c:'E',fmt:ejNumFmt('int')},
+     {ci:7,c:'G',fmt:ejNumFmt('int')},
+     {ci:9,c:'I',fmt:ejNumFmt('int')},
+     {ci:10,c:'J',fmt:ejNumFmt('currency')}
+    ].forEach(({ci,c,fmt})=>{
+      const cell = tr.getCell(ci);
+      cell.value   = {formula:`SUM(${mainRef(c)})`,result:0};
+      if(fmt) cell.numFmt = fmt;
+    });
+
+    // L=見込み売上合計 → SUM of main row L values
+    const lCell = tr.getCell(12);
+    lCell.value  = {formula:`SUM(${mainRef('L')})`,result:0};
+    lCell.numFmt = ejNumFmt('currency');
+
+    // 計算列 → 合計行の入力列を参照する数式
+    ejSetFormulas(tr, t);
+    [[4,'currency'],[6,'pct'],[8,'pct'],[11,'roas'],[13,'roas']].forEach(([ci,type])=>{
+      const fmt = ejNumFmt(type); if(fmt) tr.getCell(ci).numFmt = fmt;
+    });
+    tr.getCell(12).value = {formula:`SUM(${mainRef('L')})`,result:0}; // 見込み売上はSUM
+    tr.getCell(12).numFmt = ejNumFmt('currency');
+    tr.getCell(13).value  = {formula:`IFERROR(L${t}/B${t},0)`,result:0}; // 見込みROASは合計行参照
+
+    // スタイル
+    XL_COLS.forEach(([,key,orange,type],i)=>{
+      ejStyleCell(tr.getCell(i+1), type, false, false, true, false);
+    });
+    tr.getCell(1).value = '合計';
+  }
+
+  ws.addRow([]); // 期間間の空白行
+  return totalRowNumber; // 全店舗合計シート構築用に合計行番号を返す
+}
+
+// 新しいシートを作って1期間分だけ表示（別ファイル出力用）
+async function addEjSheet(wb, sheetName, rows, periodStr) {
+  const ws = wb.addWorksheet(sheetName.slice(0,31));
+  ws.columns = XL_COLS.map(([,,,,w])=>({width:w}));
+  const totalRowNum = addEjBlock(ws, rows, periodStr);
+  ws.views = [{state:'frozen', xSplit:1, ySplit:2}];
+  return totalRowNum; // 全店舗合計シートの参照先として返す
+}
+
+// ── 全店舗合計シート（店舗別サマリー・各店舗シート参照）────────────────────
+// storeInfos: [{sheetName, displayName, totalRowNum}]
+//   sheetName  : ワークブック上の実際のシート名（数式参照に使用）
+//   displayName: 表示用店舗名（短縮形）
+//   totalRowNum: 各店舗シートの合計行番号（addEjBlockの戻り値）
+
+const SUM_COL_W = [{width:22},{width:13},{width:9},{width:13},{width:9},{width:10},{width:13},{width:10},{width:12}];
+const SUM_HDRS  = ['店舗','広告費','予約数','CPA(予約)','来店数','来店率','売上','ROAS','見込みROAS'];
+const SUM_ORA   = new Set([5,6]); // 来店数・来店率 = orange
+const SUM_SIDE_KW = ['熊本']; // 右側セクションに表示する店舗キーワード
+// 列番号→列文字（例: 1→'A', 11→'K', 19→'S'）
+const colLetter = n => {
+  let r='',m=n; while(m>0){m--;r=String.fromCharCode(65+m%26)+r;m=Math.floor(m/26);} return r;
+};
+
+// addSummaryBlock: 各店舗シートの合計行をクロスシート数式で参照
+// 熊本院はOFFSET=10列右（列K〜S）に別セクション表示
+function addSummaryBlock(ws, storeInfos, pstr) {
+  const OFFSET = 10; // 右セクション開始列オフセット（J=10が区切り, K=11〜S=19）
+  const N = 9;       // セクションの列数
+
+  // 左右セクション分割: SUM_SIDE_KWに含まれる店舗 → 右セクション
+  const mainStores = storeInfos.filter(x=>!SUM_SIDE_KW.some(kw=>x.displayName.includes(kw)));
+  const sideStores = storeInfos.filter(x=> SUM_SIDE_KW.some(kw=>x.displayName.includes(kw)));
+  const hasSide = sideStores.length > 0;
+
+  // 右セクション分の列幅を追加
+  if(hasSide){
+    ws.getColumn(OFFSET).width=2; // J: 区切り列
+    SUM_COL_W.forEach(({width},i)=>{ ws.getColumn(OFFSET+1+i).width=width; });
+  }
+
+  // 期間ラベル行
+  const pr=ws.addRow([]); pr.height=20;
+  const stylePeriod=(off)=>{
+    for(let i=1;i<=N;i++){
+      const c=pr.getCell(i+off);
+      c.fill=ejFill('FF1A3D6B');
+      c.font={color:{argb:'FFFFFFFF'},bold:true,size:12};
+      c.alignment={horizontal:i===1?'left':'center',vertical:'middle'};
+      c.border=EJ_BORDER;
+    }
+    pr.getCell(1+off).value=pstr;
+  };
+  stylePeriod(0);
+  if(hasSide) stylePeriod(OFFSET);
+
+  // ヘッダー行
+  const hr=ws.addRow([]); hr.height=20;
+  const styleHeader=(off)=>{
+    SUM_HDRS.forEach((h,i)=>{
+      const c=hr.getCell(i+1+off);
+      c.value=h;
+      c.fill=ejFill(SUM_ORA.has(i+1)?'FFE8762E':'FF1A3D6B');
+      c.font={color:{argb:'FFFFFFFF'},bold:true,size:11};
+      c.alignment={horizontal:'center',vertical:'middle'};
+      c.border=EJ_BORDER;
+    });
+  };
+  styleHeader(0);
+  if(hasSide) styleHeader(OFFSET);
+
+  // データ行（左右を同じ行に並べる）
+  const mainRowNums=[];
+  const maxRows=Math.max(mainStores.length, sideStores.length);
+
+  // 店舗1行分のデータを書き込む（off=0:左, off=OFFSET:右）
+  const writeStoreRow=(row,off,displayName,sheetName,totalRowNum)=>{
+    const r=row.number;
+    const ref=`'${sheetName}'`;
+    const t=totalRowNum;
+    const CL=i=>colLetter(i+off); // オフセット付き列文字
+    row.getCell(1+off).value=displayName;
+    row.getCell(1+off).font={size:11,bold:true};
+    row.getCell(1+off).border=EJ_BORDER;
+    row.getCell(1+off).alignment={horizontal:'left',vertical:'middle'};
+    const setF=(ci,formula,fmt,isCS=false)=>{
+      const c=row.getCell(ci+off);
+      c.value={formula,result:0}; if(fmt) c.numFmt=fmt;
+      c.font={size:11,bold:true,color:{argb:isCS?'FF008000':'FF000000'}};
+      c.border=EJ_BORDER; c.alignment={horizontal:'right',vertical:'middle'};
+    };
+    setF(2,`${ref}!B${t}`,ejNumFmt('currency'),true);
+    setF(3,`${ref}!C${t}`,ejNumFmt('int'),true);
+    setF(4,`IFERROR(${CL(2)}${r}/${CL(3)}${r},0)`,ejNumFmt('currency'));
+    setF(5,`${ref}!E${t}`,ejNumFmt('int'),true);
+    setF(6,`${ref}!F${t}`,'0.0%',true);
+    setF(7,`${ref}!J${t}`,ejNumFmt('currency'),true);
+    setF(8,`IFERROR(${CL(7)}${r}/${CL(2)}${r},0)`,'0.0%');
+    setF(9,`IFERROR(${ref}!L${t}/${ref}!B${t},0)`,'0.0%');
+  };
+
+  for(let i=0;i<maxRows;i++){
+    const dr=ws.addRow([]); const r=dr.number; dr.height=18;
+    if(i<mainStores.length && mainStores[i].totalRowNum){
+      mainRowNums.push(r);
+      writeStoreRow(dr,0,mainStores[i].displayName,mainStores[i].sheetName,mainStores[i].totalRowNum);
+    }
+    if(i<sideStores.length && sideStores[i].totalRowNum){
+      writeStoreRow(dr,OFFSET,sideStores[i].displayName,sideStores[i].sheetName,sideStores[i].totalRowNum);
+    }
+  }
+
+  if(!mainRowNums.length && !hasSide){ ws.addRow([]); return; }
+
+  // 全店合計行（左セクションのみ）
+  if(mainRowNums.length>0){
+    const totRow=ws.addRow([]); const t=totRow.number; totRow.height=20;
+    const CL=i=>colLetter(i);
+    const SUM=col=>`SUM(${mainRowNums.map(n=>`${col}${n}`).join(',')})`;
+    const stCell=(ci,formula,fmt)=>{
+      const c=totRow.getCell(ci);
+      c.value={formula,result:0}; if(fmt) c.numFmt=fmt;
+      c.font={size:11,bold:true,color:{argb:'FF000000'}};
+      c.fill=ejFill('FFE8EEFF'); c.border=EJ_BORDER;
+      c.alignment={horizontal:'right',vertical:'middle'};
+    };
+    totRow.getCell(1).value='全店合計';
+    totRow.getCell(1).font={size:11,bold:true};
+    totRow.getCell(1).fill=ejFill('FFE8EEFF'); totRow.getCell(1).border=EJ_BORDER;
+    totRow.getCell(1).alignment={horizontal:'left',vertical:'middle'};
+    stCell(2,SUM('B'),ejNumFmt('currency'));
+    stCell(3,SUM('C'),ejNumFmt('int'));
+    stCell(4,`IFERROR(${CL(2)}${t}/${CL(3)}${t},0)`,ejNumFmt('currency'));
+    stCell(5,SUM('E'),ejNumFmt('int'));
+    const canR=mainStores.filter(x=>x.totalRowNum).map(x=>`'${x.sheetName}'!G${x.totalRowNum}`).join('+');
+    stCell(6,`IFERROR(${CL(5)}${t}/(${CL(5)}${t}+(${canR||0})),0)`,'0.0%');
+    stCell(7,SUM('G'),ejNumFmt('currency'));
+    stCell(8,`IFERROR(${CL(7)}${t}/${CL(2)}${t},0)`,'0.0%');
+    const mikR=mainStores.filter(x=>x.totalRowNum).map(x=>`'${x.sheetName}'!L${x.totalRowNum}`).join('+');
+    stCell(9,`IFERROR((${mikR||0})/${CL(2)}${t},0)`,'0.0%');
+  }
+
+  ws.addRow([]); // 期間間の空白行
+}
+
+// ── スプシ貼付け用・全店舗合計ブロック（9列・直接値） ─────────────────────
+// mainRows : 熊本以外の店舗行（各 row に menu, adSpend, reservations, visits, visitRate, sales, expectedRoas）
+// sideRows : 熊本院の行（同上）
+// totalRow : 全店舗合計行（同上）
+// periodLabel: 期間ラベル文字列
+function addPasteSummaryBlock(ws, mainRows, sideRows, totalRow, periodLabel) {
+  const OFFSET = 11; // K=11 区切り, L=12〜T=20
+  const N = 10;
+  const PASTE_HDRS = [...SUM_HDRS, '備考'];
+  const PASTE_COL_W = [...SUM_COL_W, {width:20}];
+  const hasSide = sideRows.length > 0;
+
+  // 右セクション列幅をセット（L以降）
+  if (hasSide) {
+    ws.getColumn(OFFSET).width = 2; // K: 区切り
+    PASTE_COL_W.forEach(({width}, i) => { ws.getColumn(OFFSET + 1 + i).width = width; });
+  }
+
+  // 期間ラベル行
+  const pr = ws.addRow([]); pr.height = 20;
+  const stylePeriod = off => {
+    for (let i = 1; i <= N; i++) {
+      const c = pr.getCell(i + off);
+      c.fill = ejFill(SUM_ORA.has(i) ? 'FFE8762E' : 'FF1A3D6B');
+      c.font = {color:{argb:'FFFFFFFF'}, bold:true, size:12};
+      c.alignment = {horizontal:i===1?'left':'center', vertical:'middle'};
+      c.border = EJ_BORDER;
+    }
+    pr.getCell(1 + off).value = periodLabel;
+  };
+  stylePeriod(0);
+  if (hasSide) stylePeriod(OFFSET);
+
+  // ヘッダー行
+  const hr = ws.addRow([]); hr.height = 20;
+  const styleHeader = off => {
+    PASTE_HDRS.forEach((h, i) => {
+      const c = hr.getCell(i + 1 + off);
+      c.value = h;
+      c.fill = ejFill(SUM_ORA.has(i + 1) ? 'FFE8762E' : 'FF1A3D6B');
+      c.font = {color:{argb:'FFFFFFFF'}, bold:true, size:11};
+      c.alignment = {horizontal:'center', vertical:'middle'};
+      c.border = EJ_BORDER;
+    });
+  };
+  styleHeader(0);
+  if (hasSide) styleHeader(OFFSET);
+
+  // 1行分の値をセット（off=0:左, off=OFFSET:右）
+  const writeRow = (dr, row, off, isAlt) => {
+    const r = dr.number;
+    const CL = i => colLetter(i + off);
+
+    // ① 店舗名
+    const mc = dr.getCell(1 + off);
+    mc.value = row.menu || '';
+    mc.font = {size:11, bold:true};
+    mc.border = EJ_BORDER;
+    mc.alignment = {horizontal:'left', vertical:'middle'};
+    if (isAlt) mc.fill = ejFill('FFF8F9FF');
+
+    // ② 広告費（青=入力値）
+    const bc = dr.getCell(2 + off);
+    bc.value = row.adSpend ?? null;
+    bc.numFmt = ejNumFmt('currency');
+    bc.font = {size:11, bold:true, color:{argb:'FF0000FF'}};
+    bc.border = EJ_BORDER; bc.alignment = {horizontal:'right', vertical:'middle'};
+    if (isAlt) bc.fill = ejFill('FFF8F9FF');
+
+    // ③ 予約数（青=入力値）
+    const cc = dr.getCell(3 + off);
+    cc.value = row.reservations ?? null;
+    cc.numFmt = ejNumFmt('int');
+    cc.font = {size:11, bold:true, color:{argb:'FF0000FF'}};
+    cc.border = EJ_BORDER; cc.alignment = {horizontal:'right', vertical:'middle'};
+    if (isAlt) cc.fill = ejFill('FFF8F9FF');
+
+    // ④ CPA（数式）
+    const dc = dr.getCell(4 + off);
+    dc.value = {formula:`IFERROR(${CL(2)}${r}/${CL(3)}${r},0)`, result:0};
+    dc.numFmt = ejNumFmt('currency');
+    dc.font = {size:11, bold:true};
+    dc.border = EJ_BORDER; dc.alignment = {horizontal:'right', vertical:'middle'};
+    if (isAlt) dc.fill = ejFill('FFF8F9FF');
+
+    // ⑤ 来店数（青=入力値・オレンジ）
+    const ec = dr.getCell(5 + off);
+    ec.value = row.visits ?? null;
+    ec.numFmt = ejNumFmt('int');
+    ec.font = {size:11, bold:true, color:{argb:'FF0000FF'}};
+    ec.fill = ejFill(isAlt ? 'FFFFEEE4' : 'FFFFF3EC');
+    ec.border = EJ_BORDER; ec.alignment = {horizontal:'right', vertical:'middle'};
+
+    // ⑥ 来店率（直接値・オレンジ）
+    const fc = dr.getCell(6 + off);
+    fc.value = row.visitRate ?? null;
+    fc.numFmt = '0.0%';
+    fc.font = {size:11, bold:true};
+    fc.fill = ejFill(isAlt ? 'FFFFEEE4' : 'FFFFF3EC');
+    fc.border = EJ_BORDER; fc.alignment = {horizontal:'right', vertical:'middle'};
+
+    // ⑦ 売上（青=入力値）
+    const gc = dr.getCell(7 + off);
+    gc.value = row.sales ?? null;
+    gc.numFmt = ejNumFmt('currency');
+    gc.font = {size:11, bold:true, color:{argb:'FF0000FF'}};
+    gc.border = EJ_BORDER; gc.alignment = {horizontal:'right', vertical:'middle'};
+    if (isAlt) gc.fill = ejFill('FFF8F9FF');
+
+    // ⑧ ROAS（数式: G/B → 0.0% 形式）
+    const hc = dr.getCell(8 + off);
+    hc.value = {formula:`IFERROR(${CL(7)}${r}/${CL(2)}${r},0)`, result:0};
+    hc.numFmt = '0.0%';
+    hc.font = {size:11, bold:true};
+    hc.border = EJ_BORDER; hc.alignment = {horizontal:'right', vertical:'middle'};
+    if (isAlt) hc.fill = ejFill('FFF8F9FF');
+
+    // ⑨ 見込みROAS（直接値・既に×100済みなので÷100してから0.0%フォーマット）
+    const ic = dr.getCell(9 + off);
+    ic.value = row.expectedRoas != null ? row.expectedRoas / 100 : null;
+    ic.numFmt = '0.0%';
+    ic.font = {size:11, bold:true};
+    ic.border = EJ_BORDER; ic.alignment = {horizontal:'right', vertical:'middle'};
+    if (isAlt) ic.fill = ejFill('FFF8F9FF');
+
+    // ⑩ 備考
+    const jc = dr.getCell(10 + off);
+    jc.value = row.note || '';
+    jc.font = {size:11};
+    jc.border = EJ_BORDER; jc.alignment = {horizontal:'left', vertical:'middle'};
+    if (isAlt) jc.fill = ejFill('FFF8F9FF');
+  };
+
+  // データ行（左右を同じ行に並べる）
+  const maxR = Math.max(mainRows.length, sideRows.length);
+  for (let i = 0; i < maxR; i++) {
+    const dr = ws.addRow([]); dr.height = 18;
+    if (i < mainRows.length) writeRow(dr, mainRows[i], 0, i % 2 === 1);
+    if (i < sideRows.length) writeRow(dr, sideRows[i], OFFSET, i % 2 === 1);
+  }
+
+  // 全店舗合計行
+  if (totalRow) {
+    const tr = ws.addRow([]); tr.height = 20;
+    const r = tr.number;
+    const CL = i => colLetter(i);
+    const setT = (ci, val, fmt, isFormula) => {
+      const c = tr.getCell(ci);
+      c.value = isFormula ? {formula: val, result:0} : (val ?? null);
+      if (fmt) c.numFmt = fmt;
+      c.font = {size:11, bold:true, color:{argb:'FF000000'}};
+      c.fill = ejFill('FFE8EEFF');
+      c.border = EJ_BORDER;
+      c.alignment = {horizontal: ci===1 ? 'left' : 'right', vertical:'middle'};
+    };
+    setT(1, '全店舗合計');
+    setT(2, totalRow.adSpend,      ejNumFmt('currency'));
+    setT(3, totalRow.reservations, ejNumFmt('int'));
+    setT(4, `IFERROR(${CL(2)}${r}/${CL(3)}${r},0)`, ejNumFmt('currency'), true);
+    setT(5, totalRow.visits,  ejNumFmt('int'));
+    setT(6, totalRow.visitRate,    '0.0%');
+    setT(7, totalRow.sales,        ejNumFmt('currency'));
+    setT(8, `IFERROR(${CL(7)}${r}/${CL(2)}${r},0)`, '0.0%', true);
+    setT(9, totalRow.expectedRoas != null ? totalRow.expectedRoas / 100 : null, '0.0%');
+    setT(10, '');
+  }
+
+  ws.addRow([]); // 空白行（次のブロックとの区切り）
+}
+
+// Excelシート名に使えない文字を置換（* ? : \ / [ ] は禁止）
+const safeSheet = (s) => s.replace(/[*?:\\/\[\]]/g, '-').slice(0, 31);
+
+/* =====================================================================
+   フォローアップ Excel 出力用定数・関数
+   ===================================================================== */
+
+// [ヘッダー名, dataKey, orange?, type, 幅]
+// A:メニュー B:来店数 C:来店率 D:キャンセル E:キャンセル率 F:予約中(今後) G:売上
+const FL_COLS = [
+  ['メニュー',     'menuName',     false, 'menu',     36],
+  ['来店数',       'visited',      true,  'int',       9],
+  ['来店率',       'visitRate',    true,  'pct',      10],
+  ['キャンセル',   'cancelled',    true,  'int',      11],
+  ['キャンセル率', 'cancelRate',   true,  'pct',      13],
+  ['予約中(今後)', 'futurePending',false, 'int',      13],
+  ['売上',         'sales',        false, 'currency', 13],
+];
+// 数式で計算する列（値はJSで入れない）
+const FL_FORMULA_KEYS = new Set(['visitRate','cancelRate']);
+// 入力値列（青テキスト）
+const FL_INPUT_KEYS   = new Set(['visited','cancelled','futurePending','sales']);
+
+function addFollowupBlock(ws, rows, headerStr) {
+  // 期間ラベル行
+  const pr = ws.addRow(FL_COLS.map((_,i) => i===0 ? headerStr : null));
+  pr.height = 20;
+  FL_COLS.forEach(([,,orange],i) => {
+    const c = pr.getCell(i+1);
+    c.fill      = ejFill(orange ? 'FFE8762E' : 'FF1A3D6B');
+    c.font      = {color:{argb:'FFFFFFFF'}, bold:i===0, size:12};
+    c.alignment = {horizontal:i===0?'left':'center', vertical:'middle'};
+    c.border    = EJ_BORDER;
+  });
+
+  // ヘッダー行
+  const hr = ws.addRow(FL_COLS.map(([hdr]) => hdr));
+  hr.height = 20;
+  FL_COLS.forEach(([hdr,,orange],i) => {
+    const c = hr.getCell(i+1);
+    c.value = hdr;
+    c.fill  = ejFill(orange ? 'FFE8762E' : 'FF1A3D6B');
+    c.font  = {color:{argb:'FFFFFFFF'}, bold:true, size:11};
+    c.alignment = {horizontal:'center', vertical:'middle'};
+    c.border = EJ_BORDER;
+  });
+
+  const mainRowNums = [];
+
+  // データ行
+  rows.forEach((row, ri) => {
+    const vals = FL_COLS.map(([,key]) => FL_FORMULA_KEYS.has(key) ? null : (row[key] ?? null));
+    const dr = ws.addRow(vals);
+    const r  = dr.number;
+    mainRowNums.push(r);
+    dr.height = 18;
+
+    FL_COLS.forEach(([,key,orange,type],i) => {
+      const cell = dr.getCell(i+1);
+      const fmt  = ejNumFmt(type);
+      if (fmt) cell.numFmt = fmt;
+      cell.border    = EJ_BORDER;
+      cell.alignment = {horizontal: type==='menu'?'left':'right', vertical:'middle'};
+      const isInput  = FL_INPUT_KEYS.has(key);
+      const color    = isInput ? 'FF0000FF' : 'FF000000';
+      if (ri%2===1) {
+        cell.fill = ejFill(orange ? 'FFFFEEE4' : 'FFEEF2FF');
+      } else if (orange) {
+        cell.fill = ejFill('FFFFF3EC');
+      }
+      cell.font = {size:11, bold:true, color:{argb:color}};
+    });
+
+    // 来店率・キャンセル率は数式
+    // B=来店数, C=来店率, D=キャンセル, E=キャンセル率
+    dr.getCell(3).value = {formula:`IFERROR(B${r}/(B${r}+D${r}),0)`, result:0};
+    dr.getCell(3).numFmt = '0.0%';
+    dr.getCell(5).value = {formula:`IFERROR(D${r}/(B${r}+D${r}),0)`, result:0};
+    dr.getCell(5).numFmt = '0.0%';
+  });
+
+  // 合計行
+  let totalRowNumber = null;
+  if (rows.length > 0) {
+    const tr = ws.addRow(['合計']);
+    const t  = tr.number;
+    totalRowNumber = t;
+    tr.height = 20;
+
+    const mainRef = col => mainRowNums.map(n => `${col}${n}`).join(',');
+    // B=来店数, D=キャンセル, F=予約中(今後) → int SUM
+    [{ci:2,c:'B'},{ci:4,c:'D'},{ci:6,c:'F'}].forEach(({ci,c}) => {
+      const cell = tr.getCell(ci);
+      cell.value  = {formula:`SUM(${mainRef(c)})`, result:0};
+      cell.numFmt = ejNumFmt('int');
+    });
+    // G=売上 → currency SUM
+    tr.getCell(7).value  = {formula:`SUM(${mainRef('G')})`, result:0};
+    tr.getCell(7).numFmt = ejNumFmt('currency');
+    // 来店率・キャンセル率（合計行参照）
+    tr.getCell(3).value  = {formula:`IFERROR(B${t}/(B${t}+D${t}),0)`, result:0};
+    tr.getCell(3).numFmt = '0.0%';
+    tr.getCell(5).value  = {formula:`IFERROR(D${t}/(B${t}+D${t}),0)`, result:0};
+    tr.getCell(5).numFmt = '0.0%';
+
+    FL_COLS.forEach(([,key,orange,type],i) => {
+      const c = tr.getCell(i+1);
+      c.fill   = ejFill('FFE8EEFF');
+      c.font   = {bold:true, size:11, color:{argb:'FF000000'}};
+      c.border = EJ_BORDER;
+      c.alignment = {horizontal: type==='menu'?'left':'right', vertical:'middle'};
+    });
+    tr.getCell(1).value = '合計';
+  }
+
+  ws.addRow([]);
+  return totalRowNumber;
+}
+
+// 全店舗合計シート（フォローアップ用）
+// 列: 店舗 | 来店数 | 来店率 | キャンセル | キャンセル率 | 予約中(今後) | 売上
+const FL_SUM_HDRS  = ['店舗','来店数','来店率','キャンセル','キャンセル率','予約中(今後)','売上'];
+const FL_SUM_ORA   = new Set([2,3,4,5]); // オレンジ列インデックス(1-based)
+const FL_SUM_COL_W = [{width:22},{width:9},{width:10},{width:11},{width:13},{width:13},{width:13}];
+
+function addFollowupSummaryBlock(ws, storeInfos, headerStr) {
+  // 期間ラベル
+  const pr = ws.addRow([]);
+  pr.height = 20;
+  for (let i=1; i<=7; i++) {
+    const c = pr.getCell(i);
+    c.fill      = ejFill('FF1A3D6B');
+    c.font      = {color:{argb:'FFFFFFFF'}, bold:i===1, size:12};
+    c.alignment = {horizontal:i===1?'left':'center', vertical:'middle'};
+    c.border    = EJ_BORDER;
+  }
+  pr.getCell(1).value = headerStr;
+
+  // ヘッダー行
+  const hr = ws.addRow(FL_SUM_HDRS);
+  hr.height = 20;
+  FL_SUM_HDRS.forEach((h,i) => {
+    const c = hr.getCell(i+1);
+    c.value     = h;
+    c.fill      = ejFill(FL_SUM_ORA.has(i+1) ? 'FFE8762E' : 'FF1A3D6B');
+    c.font      = {color:{argb:'FFFFFFFF'}, bold:true, size:11};
+    c.alignment = {horizontal:'center', vertical:'middle'};
+    c.border    = EJ_BORDER;
+  });
+
+  const dataRowNums = [];
+  storeInfos.forEach((info, ri) => {
+    const dr = ws.addRow([]);
+    const r  = dr.number;
+    dataRowNums.push(r);
+    dr.height = 18;
+    const ref = `'${info.sheetName}'`;
+    const t   = info.totalRowNum;
+    const isBg = ri%2===1;
+
+    // 店舗名
+    const nc = dr.getCell(1);
+    nc.value     = info.displayName;
+    nc.font      = {size:11, bold:true};
+    nc.border    = EJ_BORDER;
+    nc.alignment = {horizontal:'left', vertical:'middle'};
+    if (isBg) nc.fill = ejFill('FFEEF2FF');
+
+    // 数値列（クロスシート参照）
+    // B=来店数, C=来店率, D=キャンセル, E=キャンセル率, F=予約中(今後), G=売上
+    const setRef = (ci, formula, fmt) => {
+      const c = dr.getCell(ci);
+      c.value  = {formula, result:0};
+      if (fmt) c.numFmt = fmt;
+      c.font   = {size:11, bold:true, color:{argb:'FF008000'}};
+      c.border = EJ_BORDER;
+      c.alignment = {horizontal:'right', vertical:'middle'};
+      if (isBg) c.fill = ejFill(FL_SUM_ORA.has(ci) ? 'FFFFEEE4' : 'FFEEF2FF');
+      else if (FL_SUM_ORA.has(ci)) c.fill = ejFill('FFFFF3EC');
+    };
+    setRef(2, `${ref}!B${t}`, '#,##0');
+    setRef(3, `${ref}!C${t}`, '0.0%');
+    setRef(4, `${ref}!D${t}`, '#,##0');
+    setRef(5, `${ref}!E${t}`, '0.0%');
+    setRef(6, `${ref}!F${t}`, '#,##0');
+    setRef(7, `${ref}!G${t}`, '¥#,##0');
+  });
+
+  // 全店合計行
+  if (dataRowNums.length > 0) {
+    const tr = ws.addRow([]);
+    const t  = tr.number;
+    tr.height = 20;
+    const SUM = col => `SUM(${dataRowNums.map(n=>`${col}${n}`).join(',')})`;
+    tr.getCell(1).value = '全店合計';
+    // B=来店数, D=キャンセル, F=予約中(今後), G=売上
+    [[2,'B','#,##0'],[4,'D','#,##0'],[6,'F','#,##0'],[7,'G','¥#,##0']].forEach(([ci,col,fmt]) => {
+      const c = tr.getCell(ci);
+      c.value  = {formula:SUM(col), result:0};
+      c.numFmt = fmt;
+      c.font   = {size:11, bold:true};
+      c.fill   = ejFill('FFE8EEFF');
+      c.border = EJ_BORDER;
+      c.alignment = {horizontal:'right', vertical:'middle'};
+    });
+    // 来店率・キャンセル率
+    tr.getCell(3).value  = {formula:`IFERROR(B${t}/(B${t}+D${t}),0)`, result:0};
+    tr.getCell(3).numFmt = '0.0%';
+    tr.getCell(5).value  = {formula:`IFERROR(D${t}/(B${t}+D${t}),0)`, result:0};
+    tr.getCell(5).numFmt = '0.0%';
+    [1,3,5].forEach(ci => {
+      tr.getCell(ci).font   = {size:11, bold:true};
+      tr.getCell(ci).fill   = ejFill('FFE8EEFF');
+      tr.getCell(ci).border = EJ_BORDER;
+      if (ci!==1) tr.getCell(ci).alignment = {horizontal:'right', vertical:'middle'};
+      else tr.getCell(ci).alignment = {horizontal:'left', vertical:'middle'};
+    });
+  }
+  ws.addRow([]);
+}
+
+async function ejDownload(wb, filename) {
+  const buf = await wb.xlsx.writeBuffer();
+  const blob = new Blob([buf], {type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href=url; a.download=filename; a.style.display='none';
+  document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  setTimeout(()=>URL.revokeObjectURL(url),2000);
+}
+
+/* =====================================================================
+   UIコンポーネント
+   ===================================================================== */
+
+// ── ファイルドロップゾーン ────────────────────────────────────────────
+function DropZone({label, onFile, fileName, encoding, color='blue', loading=false}) {
+  const [drag,setDrag]=useState(false);
+  const ref=useRef();
+  const acc=color==='orange'?'#e8762e':'#1a3d6b';
+  return (
+    <div className={`drop-zone flex flex-col items-center justify-center p-6 bg-white shadow-sm${drag?' drag':''}`}
+      style={{borderColor:drag?acc:'#d1d5db',minHeight:110,opacity:loading?0.7:1,pointerEvents:loading?'none':'auto'}}
+      onDragOver={e=>{e.preventDefault();setDrag(true);}}
+      onDragLeave={()=>setDrag(false)}
+      onDrop={e=>{e.preventDefault();setDrag(false);const f=e.dataTransfer.files[0];if(f)onFile(f);}}
+      onClick={()=>!loading&&ref.current.click()}>
+      <input ref={ref} type="file" accept=".csv" className="hidden"
+        onChange={e=>{const f=e.target.files[0];if(f)onFile(f);e.target.value='';}} />
+      <div className="text-3xl mb-1">{loading?'⏳':'📂'}</div>
+      <div className="font-semibold" style={{color:acc}}>{label}</div>
+      {loading
+        ? <div className="mt-1 text-xs text-blue-600" style={{animation:'pulse 1.5s ease-in-out infinite'}}>読み込み中... しばらくお待ちください</div>
+        : fileName
+          ? <div className="mt-1 text-xs text-green-700 bg-green-50 px-3 py-1 rounded-full">✅ {fileName} {encoding&&`(${encoding})`}</div>
+          : <div className="mt-1 text-xs text-gray-400">ドロップ、またはクリックして選択</div>}
+    </div>
+  );
+}
+
+// ── CSVプレビュー ─────────────────────────────────────────────────────
+function CsvPreview({rows,headers,title}) {
+  if(!rows||!rows.length) return null;
+  const preview=rows.slice(0,6);
+  return (
+    <div className="mt-3">
+      <div className="text-xs font-semibold text-gray-500 mb-1">{title}（先頭{preview.length}行）</div>
+      <div className="overflow-x-auto rounded border border-gray-200">
+        <table className="text-xs border-collapse">
+          <thead><tr>{headers.map(h=><th key={h} className="bg-gray-700 text-white px-2 py-1 border border-gray-600 whitespace-nowrap">{h}</th>)}</tr></thead>
+          <tbody>{preview.map((r,i)=>(
+            <tr key={i} className={i%2===0?'bg-white':'bg-gray-50'}>
+              {headers.map(h=><td key={h} className="px-2 py-1 border border-gray-200 whitespace-nowrap max-w-xs overflow-hidden">{r[h]??''}</td>)}
+            </tr>
+          ))}</tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+// ── 列マッピング編集 ──────────────────────────────────────────────────
+function ColMapEditor({title,colMap,setColMap,headers,labels}) {
+  return (
+    <div className="bg-white rounded-lg p-4 border border-gray-200 shadow-sm">
+      <div className="font-semibold text-sm text-gray-700 mb-3">{title} — 列マッピング</div>
+      <div className="grid grid-cols-2 gap-2">
+        {Object.entries(labels).map(([f,lbl])=>(
+          <div key={f} className="flex items-center gap-2 text-sm">
+            <span className="w-32 text-gray-500 shrink-0 text-xs">{lbl}:</span>
+            <select className="flex-1 border border-gray-300 rounded px-2 py-1 text-xs bg-white"
+              value={colMap[f]||''} onChange={e=>setColMap(prev=>({...prev,[f]:e.target.value||undefined}))}>
+              <option value="">-- 未設定 --</option>
+              {headers.map(h=><option key={h} value={h}>{h}</option>)}
+            </select>
+            {colMap[f]&&<span className="text-green-500 text-xs">✓</span>}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ── キャンペーン紐づけUI ──────────────────────────────────────────────
+function CampaignMapper({maps,setMaps,stores,menus}) {
+  const confLabel={manual:'手動',id:'ID自動',keyword:'KW',unknown:'不明'};
+  const confColor={manual:'text-purple-600',id:'text-green-600',keyword:'text-blue-500',unknown:'text-red-400'};
+  const upd=(i,f,v)=>setMaps(prev=>{
+    const nx=[...prev]; nx[i]={...nx[i],[f]:v,confidence:'manual'};
+    saveMappings(nx.filter(m=>m.confidence==='manual')); return nx;
+  });
+  return (
+    <div className="bg-white rounded-lg border border-gray-200 overflow-hidden shadow-sm">
+      <div className="px-4 py-2 text-white text-sm font-semibold" style={{background:'#1a3d6b'}}>
+        広告キャンペーン ↔ 店舗・メニュー 紐づけ
+      </div>
+      <div className="overflow-x-auto">
+        <table className="text-xs w-full border-collapse">
+          <thead><tr className="bg-gray-100">
+            <th className="px-3 py-2 text-left border border-gray-200">キャンペーン名</th>
+            <th className="px-3 py-2 text-left border border-gray-200">判定</th>
+            <th className="px-3 py-2 text-left border border-gray-200">店舗名</th>
+            <th className="px-3 py-2 text-left border border-gray-200">予約メニュー</th>
+          </tr></thead>
+          <tbody>
+            {maps.map((m,i)=>(
+              <tr key={i} className={i%2===0?'bg-white':'bg-gray-50'}>
+                <td className="px-3 py-1.5 border border-gray-200 max-w-xs text-gray-700">{m.campaignName}</td>
+                <td className={`px-3 py-1.5 border border-gray-200 font-medium ${confColor[m.confidence]}`}>{confLabel[m.confidence]}</td>
+                <td className="px-3 py-1.5 border border-gray-200">
+                  <select className={`rounded px-1 py-0.5 bg-white w-44 text-xs border ${(!m.storeName&&m.menuName)?'border-red-500 border-2 bg-red-50':'border-gray-300'}`}
+                    title={(!m.storeName&&m.menuName)?'店舗名が未設定です。この広告費は店舗別集計に計上されません':''}
+                    value={m.storeName||''} onChange={e=>upd(i,'storeName',e.target.value)}>
+                    <option value="">-- 全店舗 --</option>
+                    {stores.map(s=><option key={s} value={s}>{s}</option>)}
+                  </select>
+                  {(!m.storeName&&m.menuName)&&<div className="text-[10px] text-red-600 mt-0.5">⚠ 店舗名未設定（集計に乗りません）</div>}
+                </td>
+                <td className="px-3 py-1.5 border border-gray-200">
+                  <select className="border border-gray-300 rounded px-1 py-0.5 bg-white w-56 text-xs"
+                    value={m.menuName||''} onChange={e=>upd(i,'menuName',e.target.value)}>
+                    <option value="">-- 未設定 --</option>
+                    {menus.map(mn=><option key={mn} value={mn}>{mn}</option>)}
+                  </select>
+                </td>
+              </tr>
+            ))}
+            {maps.length===0&&<tr><td colSpan={4} className="px-4 py-4 text-center text-gray-400">Meta広告CSVをアップロードするとキャンペーン一覧が表示されます</td></tr>}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+// ── 集計テーブル ──────────────────────────────────────────────────────
+const COLS = [
+  {key:'menu',         lbl:'メニュー',    fmt:v=>v,                  ora:false, left:true},
+  {key:'adSpend',      lbl:'広告費',      fmt:fmtY,                  ora:false},
+  {key:'reservations', lbl:'予約数',      fmt:fmtN,                  ora:false},
+  {key:'cpa',          lbl:'CPA(予約)',   fmt:v=>v==null?'-':fmtY(v),ora:false},
+  {key:'visits',       lbl:'来店数',      fmt:fmtN,                  ora:true},
+  {key:'visitRate',    lbl:'来店率',      fmt:fmtP,                  ora:true},
+  {key:'cancels',      lbl:'キャンセル',  fmt:fmtN,                  ora:true},
+  {key:'cancelRate',   lbl:'キャンセル率',fmt:fmtP,                  ora:true},
+  {key:'noShows',      lbl:'未来店',      fmt:fmtN,                  ora:true},
+  {key:'sales',        lbl:'売上',        fmt:fmtY,                  ora:false},
+  {key:'roas',         lbl:'ROAS',        fmt:v=>v==null?'-':fmtR(v),ora:false},
+  {key:'expectedSales',lbl:'見込み売上',  fmt:fmtY,                  ora:false},
+  {key:'expectedRoas', lbl:'見込みROAS',  fmt:v=>v==null?'-':fmtR(v),ora:false},
+];
+const SCOLS = [{key:'storeName',lbl:'店舗名',fmt:v=>v,ora:false,left:true},...COLS];
+
+function DataTable({rows, showStore=false, period}) {
+  const [expanded, setExpanded] = useState(new Set());
+  const cols = showStore ? SCOLS : COLS;
+  const tot  = useMemo(()=>totals(rows),[rows]);
+  const toggle = useCallback(key=>setExpanded(prev=>{
+    const next=new Set(prev); next.has(key)?next.delete(key):next.add(key); return next;
+  }),[]);
+
+  if(!rows.length) return <div className="text-center py-8 text-gray-400">データがありません</div>;
+
+  // 性別行：adSpend/CPA/ROASはnull（'-'表示）、その他は実値
+  const genderCellVal = (c, g) => {
+    if(c.key==='menu')      return null;
+    if(c.key==='storeName') return '';
+    return g[c.key]; // makeGenderRowでad系はnull設定済み
+  };
+
+  return (
+    <div>
+      {period&&<div className="mb-2 flex items-center gap-2">
+        <span className="text-white text-sm font-semibold px-3 py-1 rounded" style={{background:'#e8762e'}}>{period}</span>
+        <span className="text-sm text-gray-400">{rows.length} メニュー</span>
+        <span className="text-xs text-gray-400">▶ をクリックで男女別表示</span>
+      </div>}
+      <div className="tbl-wrap rounded-lg border border-gray-200 shadow-sm">
+        <table style={{borderCollapse:'collapse',minWidth:'100%'}}>
+          <thead><tr>
+            {cols.map(c=>(
+              <th key={c.key} className={c.ora?'th-orange':'th-blue'}
+                style={c.left?{minWidth:160,textAlign:'left'}:{minWidth:88}}>
+                {c.lbl}
+              </th>
+            ))}
+          </tr></thead>
+          <tbody>
+            {rows.map((row,i)=>{
+              const key=`${row.storeName}|||${row.menu}`;
+              const isExp=expanded.has(key);
+              const hasG=row.genderBreakdown&&row.genderBreakdown.length>0;
+              const rowBg=i%2===1?'#f8f9ff':'#ffffff';
+              return (
+                <React.Fragment key={i}>
+                  {/* メイン行 */}
+                  <tr className="hover:bg-blue-50 transition-colors">
+                    {cols.map(c=>(
+                      <td key={c.key} className={`td-base${c.ora?' td-ora':''} ${c.left?'td-text':'td-num'}`}
+                        style={!c.ora?{background:rowBg}:{}}>
+                        {c.key==='menu'
+                          ? <span className="flex items-center gap-1">
+                              {hasG&&<button onClick={()=>toggle(key)}
+                                className="text-xs text-blue-500 hover:text-blue-700 w-4 shrink-0 font-bold">
+                                {isExp?'▼':'▶'}
+                              </button>}
+                              {!hasG&&<span className="w-4 shrink-0"/>}
+                              <span>{c.fmt(row[c.key])}</span>
+                            </span>
+                          : c.fmt(row[c.key])}
+                      </td>
+                    ))}
+                  </tr>
+                  {/* 性別内訳行（展開時） */}
+                  {isExp&&hasG&&row.genderBreakdown.map((g,gi)=>(
+                    <tr key={`g-${i}-${gi}`}>
+                      {cols.map(c=>(
+                        <td key={c.key}
+                          className={`td-base ${c.left?'td-text':'td-num'}`}
+                          style={{background:c.ora?'#ffeee4':'#eef2ff',fontSize:12,color:'#555'}}>
+                          {c.key==='menu'
+                            ? <span className="flex items-center gap-1 pl-5">
+                                <span className="text-gray-400">↳</span>
+                                <span className="font-medium">{g.gender}</span>
+                              </span>
+                            : c.fmt(genderCellVal(c,g))}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </React.Fragment>
+              );
+            })}
+            <tr className="tr-tot">
+              {cols.map(c=>(
+                <td key={c.key} className={`td-base ${c.left?'td-text':'td-num'}`}>
+                  {c.key==='storeName'?'':c.fmt(tot[c.key])}
+                </td>
+              ))}
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+// ── フォローアップ集計関数 ─────────────────────────────────────────────
+function computeFollowupData(storeRows, metaRows, targetMonth, cutoffDate) {
+  if (!storeRows || !metaRows) return [];
+  const adMenus = new Set(metaRows.map(r => r.menuName || r.menu).filter(Boolean));
+  if (!adMenus.size) return [];
+
+  // Base rows: registrationDate in targetMonth AND menuName in adMenus
+  const base = storeRows.filter(r => {
+    if (!r.registrationDate || !r.menuName) return false;
+    const ym = `${r.registrationDate.getFullYear()}-${String(r.registrationDate.getMonth()+1).padStart(2,'0')}`;
+    return ym === targetMonth && adMenus.has(r.menuName);
+  });
+
+  const deduped = deduplicateRows(base);
+  const cutoff = new Date(cutoffDate + 'T23:59:59');
+
+  // Group by storeName + menuName
+  const groups = {};
+  for (const r of deduped) {
+    const key = `${r.storeName}|||${r.menuName}`;
+    if (!groups[key]) groups[key] = { storeName: r.storeName, menuName: r.menuName, rows: [] };
+    groups[key].rows.push(r);
+  }
+
+  return Object.values(groups).map(g => {
+    const { storeName, menuName, rows } = g;
+    const past = rows.filter(r => r.reservationDate && r.reservationDate <= cutoff);
+    const visited = past.filter(r => r.status === '退店').length;
+    const cancelled = past.filter(r => r.status === 'キャンセル').length;
+    const sales = past.filter(r => r.status === '退店').reduce((s, r) => s + r.billingAmount, 0);
+    const denom = visited + cancelled;
+    const visitRate = denom > 0 ? visited / denom : null;
+    const cancelRate = denom > 0 ? cancelled / denom : null;
+    const futureAll = rows.filter(r => r.reservationDate && r.reservationDate > cutoff);
+    const futureVisited = futureAll.filter(r => r.status === '退店').length;
+    const futureCancelled = futureAll.filter(r => r.status === 'キャンセル').length;
+    const futurePending = futureAll.filter(r => r.status === '予約').length;
+    return { storeName, menuName, visited, cancelled, sales, visitRate, cancelRate, futureAll, futureVisited, futureCancelled, futurePending };
+  }).sort((a, b) => a.storeName.localeCompare(b.storeName, 'ja') || a.menuName.localeCompare(b.menuName, 'ja'));
+}
+
+// ── フォローアップテーブル ─────────────────────────────────────────────
+function FollowupTable({storeRows, metaRows, targetMonth, setTargetMonth, cutoffDate, setCutoffDate}) {
+  const [expanded, setExpanded] = useState(null);
+
+  const tableData = React.useMemo(() => {
+    return computeFollowupData(storeRows, metaRows, targetMonth, cutoffDate);
+  }, [storeRows, metaRows, targetMonth, cutoffDate]);
+
+  const totals = React.useMemo(() => {
+    return tableData.reduce((acc, r) => ({
+      visited: acc.visited + r.visited,
+      cancelled: acc.cancelled + r.cancelled,
+      sales: acc.sales + r.sales,
+      futureVisited: acc.futureVisited + r.futureVisited,
+      futureCancelled: acc.futureCancelled + r.futureCancelled,
+      futurePending: acc.futurePending + r.futurePending,
+    }), { visited: 0, cancelled: 0, sales: 0, futureVisited: 0, futureCancelled: 0, futurePending: 0 });
+  }, [tableData]);
+
+  const fmtDate = d => {
+    if (!d) return '';
+    return `${d.getFullYear()}/${String(d.getMonth()+1).padStart(2,'0')}/${String(d.getDate()).padStart(2,'0')}`;
+  };
+
+  const statusBadge = status => {
+    const cfg = {
+      '退店': {bg:'#dcfce7',color:'#166534'},
+      'キャンセル': {bg:'#fee2e2',color:'#991b1b'},
+      '予約': {bg:'#dbeafe',color:'#1e40af'},
+    };
+    const s = cfg[status] || {bg:'#f3f4f6',color:'#374151'};
+    return <span style={{background:s.bg,color:s.color,padding:'2px 8px',borderRadius:12,fontSize:11,fontWeight:600}}>{status}</span>;
+  };
+
+  if (!storeRows || !storeRows.length) {
+    return <div className="text-center text-gray-400 py-8">店舗CSVをアップロードするとフォローアップ一覧が表示されます</div>;
+  }
+
+  return (
+    <div>
+      {/* Controls */}
+      <div className="flex flex-wrap items-center gap-4 mb-4">
+        <div className="flex items-center gap-2">
+          <label className="text-sm font-semibold text-gray-700">対象月</label>
+          <input type="month" value={targetMonth} onChange={e=>setTargetMonth(e.target.value)}
+            className="border border-gray-300 rounded px-2 py-1 text-sm" />
+        </div>
+        <div className="flex items-center gap-2">
+          <label className="text-sm font-semibold text-gray-700">集計基準日</label>
+          <input type="date" value={cutoffDate} onChange={e=>setCutoffDate(e.target.value)}
+            className="border border-gray-300 rounded px-2 py-1 text-sm" />
+        </div>
+      </div>
+
+      {/* Table */}
+      <div className="tbl-wrap">
+        <table style={{borderCollapse:'collapse',width:'100%',minWidth:800}}>
+          <thead>
+            <tr>
+              <th className="th-blue" rowSpan={2}>店舗</th>
+              <th className="th-blue" rowSpan={2}>メニュー</th>
+              <th className="th-orange" colSpan={5}>集計基準日まで</th>
+              <th className="th-blue" colSpan={3}>今後の予約</th>
+            </tr>
+            <tr>
+              <th className="th-orange">来店数</th>
+              <th className="th-orange">来店率</th>
+              <th className="th-orange">キャンセル</th>
+              <th className="th-orange">キャンセル率</th>
+              <th className="th-orange">売上</th>
+              <th className="th-blue">来店済</th>
+              <th className="th-blue">キャンセル</th>
+              <th className="th-blue">予約中</th>
+            </tr>
+          </thead>
+          <tbody>
+            {tableData.map((r, i) => {
+              const isExp = expanded === i;
+              const rowBg = i % 2 === 0 ? '#ffffff' : '#f8f9ff';
+              return (
+                <React.Fragment key={i}>
+                  <tr onClick={()=>setExpanded(isExp ? null : i)}
+                    style={{cursor:'pointer'}}
+                    onMouseEnter={e=>{e.currentTarget.style.filter='brightness(0.97)';}}
+                    onMouseLeave={e=>{e.currentTarget.style.filter='';}}
+                  >
+                    <td className="td-base td-text" style={{background:rowBg}}>{stripBrand(r.storeName)}</td>
+                    <td className="td-base td-text" style={{background:rowBg}}>
+                      <span className="flex items-center gap-1">
+                        <span style={{fontSize:11,color:'#9ca3af'}}>{isExp ? '▼' : '▶'}</span>
+                        {r.menuName}
+                      </span>
+                    </td>
+                    <td className="td-base td-num td-ora">{r.visited}</td>
+                    <td className="td-base td-num td-ora">{r.visitRate != null ? fmtP(r.visitRate) : '-'}</td>
+                    <td className="td-base td-num td-ora">{r.cancelled}</td>
+                    <td className="td-base td-num td-ora">{r.cancelRate != null ? fmtP(r.cancelRate) : '-'}</td>
+                    <td className="td-base td-num" style={{background:rowBg}}>{fmtY(r.sales)}</td>
+                    <td className="td-base td-num" style={{background:rowBg}}>{r.futureVisited}</td>
+                    <td className="td-base td-num" style={{background:rowBg}}>{r.futureCancelled}</td>
+                    <td className="td-base td-num" style={{background:rowBg}}>{r.futurePending}</td>
+                  </tr>
+                  {isExp && r.futureAll.length > 0 && r.futureAll.map((cr, ci) => (
+                    <tr key={`exp-${i}-${ci}`} style={{background:'#f0f4ff'}}>
+                      <td className="td-base td-text" style={{fontSize:12,color:'#555',paddingLeft:24}} colSpan={2}>
+                        <span className="text-gray-400">↳</span> {cr.customerName || '（顧客名なし）'}
+                      </td>
+                      <td className="td-base td-text" style={{fontSize:12,color:'#555'}} colSpan={2}>{fmtDate(cr.reservationDate)}</td>
+                      <td className="td-base td-text" style={{fontSize:12,color:'#555'}} colSpan={2}>{fmtDate(cr.registrationDate)}</td>
+                      <td className="td-base td-text" style={{fontSize:12,color:'#555'}} colSpan={2}>{statusBadge(cr.status)}</td>
+                      <td className="td-base td-num" style={{fontSize:12,color:'#555'}} colSpan={2}>{cr.billingAmount > 0 ? fmtY(cr.billingAmount) : '-'}</td>
+                    </tr>
+                  ))}
+                  {isExp && r.futureAll.length === 0 && (
+                    <tr style={{background:'#f0f4ff'}}>
+                      <td className="td-base td-text" style={{fontSize:12,color:'#9ca3af'}} colSpan={10}>今後の予約はありません</td>
+                    </tr>
+                  )}
+                </React.Fragment>
+              );
+            })}
+            {tableData.length === 0 && (
+              <tr>
+                <td className="td-base td-text" colSpan={10} style={{textAlign:'center',color:'#9ca3af',padding:'24px'}}>
+                  該当するデータがありません。対象月やメニュー紐づけを確認してください。
+                </td>
+              </tr>
+            )}
+            <tr className="tr-tot">
+              <td className="td-base td-text">合計</td>
+              <td className="td-base td-text"></td>
+              <td className="td-base td-num">{totals.visited}</td>
+              <td className="td-base td-num">{totals.visited + totals.cancelled > 0 ? fmtP(totals.visited / (totals.visited + totals.cancelled)) : '-'}</td>
+              <td className="td-base td-num">{totals.cancelled}</td>
+              <td className="td-base td-num">{totals.visited + totals.cancelled > 0 ? fmtP(totals.cancelled / (totals.visited + totals.cancelled)) : '-'}</td>
+              <td className="td-base td-num">{fmtY(totals.sales)}</td>
+              <td className="td-base td-num">{totals.futureVisited}</td>
+              <td className="td-base td-num">{totals.futureCancelled}</td>
+              <td className="td-base td-num">{totals.futurePending}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+// ── グラフ (Chart.js) ─────────────────────────────────────────────────
+function BarChartBox({data,dataKey,label,color,fmtTip,title}) {
+  const ref=useRef(); const ch=useRef();
+  useEffect(()=>{
+    if(!ref.current||!data.length) return;
+    if(ch.current) ch.current.destroy();
+    ch.current=new Chart(ref.current,{
+      type:'bar',
+      data:{
+        labels:data.map(d=>d.name.length>12?d.name.slice(0,11)+'…':d.name),
+        datasets:[{label,data:data.map(d=>d[dataKey]||0),backgroundColor:color,borderRadius:4}]
+      },
+      options:{
+        responsive:true, maintainAspectRatio:false,
+        plugins:{legend:{display:false},tooltip:{callbacks:{label:ctx=>fmtTip?fmtTip(ctx.raw):ctx.raw}}},
+        scales:{
+          x:{ticks:{font:{size:10},maxRotation:40}},
+          y:{ticks:{font:{size:11},callback:v=>typeof v==='number'&&v>=10000?'¥'+Math.round(v/10000)+'万':v}},
+        }
+      }
+    });
+    return ()=>{if(ch.current){ch.current.destroy();ch.current=null;}};
+  },[data,dataKey]);
+  return (
+    <div className="bg-white rounded-lg shadow-sm p-4 border border-gray-100">
+      <div className="text-sm font-semibold text-gray-700 mb-2">{title}</div>
+      <div style={{height:200}}><canvas ref={ref}/></div>
+    </div>
+  );
+}
+
+function GroupedBarBox({data,title}) {
+  const ref=useRef(); const ch=useRef();
+  useEffect(()=>{
+    if(!ref.current||!data.length) return;
+    if(ch.current) ch.current.destroy();
+    ch.current=new Chart(ref.current,{
+      type:'bar',
+      data:{
+        labels:data.map(d=>d.name.length>12?d.name.slice(0,11)+'…':d.name),
+        datasets:[
+          {label:'予約数',data:data.map(d=>d.reservations),backgroundColor:'#1a3d6b',borderRadius:3},
+          {label:'来店数',data:data.map(d=>d.visits),backgroundColor:'#e8762e',borderRadius:3},
+          {label:'キャンセル',data:data.map(d=>d.cancels),backgroundColor:'#f0a06a',borderRadius:3},
+        ]
+      },
+      options:{
+        responsive:true, maintainAspectRatio:false,
+        plugins:{legend:{labels:{font:{size:11}}}},
+        scales:{x:{ticks:{font:{size:10},maxRotation:40}},y:{ticks:{font:{size:11}}}},
+      }
+    });
+    return ()=>{if(ch.current){ch.current.destroy();ch.current=null;}};
+  },[data]);
+  return (
+    <div className="bg-white rounded-lg shadow-sm p-4 border border-gray-100">
+      <div className="text-sm font-semibold text-gray-700 mb-2">{title}</div>
+      <div style={{height:200}}><canvas ref={ref}/></div>
+    </div>
+  );
+}
+
+function Charts({rows}) {
+  if(!rows||!rows.length) return null;
+  const data=rows.filter(r=>r.reservations>0).map(r=>({
+    name:r.menu, adSpend:r.adSpend, sales:r.sales,
+    roas:r.roas?Math.round(r.roas):0,
+    reservations:r.reservations, visits:r.visits, cancels:r.cancels,
+  }));
+  if(!data.length) return <div className="text-center text-gray-400 py-8">グラフ表示するデータがありません</div>;
+  return (
+    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+      <BarChartBox data={data} dataKey="adSpend" label="広告費" color="#1a3d6b" title="メニュー別 広告費" fmtTip={v=>'¥'+Math.round(v).toLocaleString()} />
+      <BarChartBox data={data} dataKey="sales"   label="売上"   color="#e8762e" title="メニュー別 売上"   fmtTip={v=>'¥'+Math.round(v).toLocaleString()} />
+      <BarChartBox data={data} dataKey="roas"    label="ROAS"   color="#2451a0" title="メニュー別 ROAS"   fmtTip={v=>v+'%'} />
+      <GroupedBarBox data={data} title="予約・来店・キャンセル比較" />
+    </div>
+  );
+}
+
+// ── 改善コメント ──────────────────────────────────────────────────────
+function AiComments({rows}) {
+  if(!rows||!rows.length) return null;
+  const cmts=[];
+  const withSpend=rows.filter(r=>r.adSpend>0);
+  const highRoas=withSpend.filter(r=>r.roas!=null&&r.roas>=300);
+  if(highRoas.length) cmts.push({t:'success',icon:'🚀',msg:`ROAS 300%以上: ${highRoas.map(r=>`「${r.menu}」(${fmtR(r.roas)})`).join('、')}。広告費増額を検討してください。`});
+  const lowRoas=withSpend.filter(r=>r.roas!=null&&r.roas<100);
+  if(lowRoas.length) cmts.push({t:'danger',icon:'📉',msg:`ROAS 100%未満（赤字）: ${lowRoas.map(r=>`「${r.menu}」(${fmtR(r.roas)})`).join('、')}。配信見直しを検討してください。`});
+  const highCpa=withSpend.filter(r=>r.cpa!=null&&r.cpa>10000&&r.visitRate!=null&&r.visitRate<0.7);
+  if(highCpa.length) cmts.push({t:'warning',icon:'⚠️',msg:`CPA高・来店率低: ${highCpa.map(r=>`「${r.menu}」`).join('、')}。広告文・LP改善が必要です。`});
+  const highCancel=rows.filter(r=>r.cancelRate!=null&&r.cancelRate>0.2);
+  if(highCancel.length) cmts.push({t:'warning',icon:'📞',msg:`キャンセル率 20%超: ${highCancel.map(r=>`「${r.menu}」(${fmtP(r.cancelRate)})`).join('、')}。リマインド強化を推奨します。`});
+  const highFuture=rows.filter(r=>r.noShows>5);
+  if(highFuture.length) cmts.push({t:'info',icon:'📅',msg:`未来店が多い: ${highFuture.map(r=>`「${r.menu}」(${r.noShows}件)`).join('、')}。見込み売上と実売上の乖離に注意。`});
+  if(!cmts.length) return <div className="text-center text-gray-400 py-8">データを集計するとコメントが表示されます</div>;
+  const sty={success:'bg-green-50 border-green-400 text-green-800',warning:'bg-yellow-50 border-yellow-400 text-yellow-800',info:'bg-blue-50 border-blue-400 text-blue-800',danger:'bg-red-50 border-red-400 text-red-800'};
+  return (
+    <div className="space-y-2">
+      {cmts.map((c,i)=>(
+        <div key={i} className={`border-l-4 pl-3 py-2 pr-3 rounded-r text-sm ${sty[c.t]}`}>
+          {c.icon} {c.msg}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/* =====================================================================
+   メインアプリ
+   ===================================================================== */
+const META_LABELS  = {date:'日付',adSpend:'広告費',campaignName:'キャンペーン名',campaignId:'キャンペーンID',adSetName:'広告セット名',adName:'広告名'};
+// gender は自動検出のみ（UIに出すと誤クリアされるため除外）
+const STORE_LABELS = {storeName:'店舗名',reservationDate:'予約日時',registrationDate:'予約登録日時',status:'状態',menuName:'予約メニュー',billingAmount:'請求金額（売上）',urlQueryParams:'URLクエリパラメータ'};
+
+// 期間ラベル生成ヘルパー
+function periodLabel(p) {
+  const s=p.start.replace(/-/g,'/'), e=p.end.replace(/-/g,'/');
+  return p.label || (s&&e?`${s} 〜 ${e}`:s||e||'全期間');
+}
+function periodStr(p) {
+  const s=p.start.replace(/-/g,'/'), e=p.end.replace(/-/g,'/');
+  return s&&e?`${s} 〜 ${e}`:s?`${s} 〜`:e?`〜 ${e}`:'全期間';
+}
+
+function App() {
+  // ── ページ全体のドラッグ&ドロップ乗っ取り防止（Chromeがファイルを直接開くのを防ぐ）
+  useEffect(()=>{
+    const prevent=e=>{e.preventDefault();e.stopPropagation();};
+    document.addEventListener('dragover',prevent);
+    document.addEventListener('drop',prevent);
+    return ()=>{
+      document.removeEventListener('dragover',prevent);
+      document.removeEventListener('drop',prevent);
+    };
+  },[]);
+
+  // ── CSVデータ ────────────────────────────────────────────────────────
+  const [metaRaw,setMetaRaw]=useState([]); const [metaHdr,setMetaHdr]=useState([]); const [metaCm,setMetaCm]=useState({});
+  const [storeRaw,setStoreRaw]=useState([]); const [storeHdr,setStoreHdr]=useState([]); const [storeCm,setStoreCm]=useState({});
+  const [metaFile,setMetaFile]=useState(''); const [storeFile,setStoreFile]=useState('');
+  const [metaEnc,setMetaEnc]=useState(''); const [storeEnc,setStoreEnc]=useState('');
+  const [metaRows,setMetaRows]=useState([]); const [storeRows,setStoreRows]=useState([]);
+  const [maps,setMaps]=useState([]);
+
+  // ── 平均客単価（蓄積データ） ─────────────────────────────────────────
+  const [avgUPRaw,setAvgUPRaw]=useState(()=>{
+    try{return JSON.parse(localStorage.getItem('avgUnitPriceRaw')||'{}');}catch{return {};}
+  });
+  useEffect(()=>{
+    localStorage.setItem('avgUnitPriceRaw',JSON.stringify(avgUPRaw));
+  },[avgUPRaw]);
+  // 取込済み予約の複合キー（重複防止・B案）: {"店舗名||顧客名||予約日時||メニュー": true}
+  const [avgUPSeen,setAvgUPSeen]=useState(()=>{
+    try{return JSON.parse(localStorage.getItem('avgUnitPriceSeen')||'{}');}catch{return {};}
+  });
+  useEffect(()=>{
+    localStorage.setItem('avgUnitPriceSeen',JSON.stringify(avgUPSeen));
+  },[avgUPSeen]);
+  // store×menu キー→単価 + |||menu キー→全店舗平均
+  const avgUP=useMemo(()=>{
+    const m={}, menuAgg={};
+    for(const [k,v] of Object.entries(avgUPRaw)){
+      if(v.n>0){
+        m[k]=v.s/v.n;
+        const mn=k.split('|||')[1];
+        if(mn){if(!menuAgg[mn])menuAgg[mn]={s:0,n:0}; menuAgg[mn].s+=v.s; menuAgg[mn].n+=v.n;}
+      }
+    }
+    for(const [mn,v] of Object.entries(menuAgg)){if(v.n>0)m[`|||${mn}`]=v.s/v.n;}
+    return m;
+  },[avgUPRaw]);
+
+  // ── 複数期間 ──────────────────────────────────────────────────────────
+  const [periods,setPeriods]=useState([{id:1,label:'',start:'',end:''}]);
+  const [activePId,setActivePId]=useState(1);
+  const nextId=useRef(2);
+
+  const addPeriod=()=>{
+    const id=nextId.current++;
+    setPeriods(prev=>[...prev,{id,label:'',start:'',end:''}]);
+    setActivePId(id);
+  };
+  const removePeriod=id=>setPeriods(prev=>{
+    const next=prev.filter(p=>p.id!==id);
+    if(activePId===id) setActivePId(next[next.length-1]?.id??1);
+    return next.length?next:[{id:1,label:'',start:'',end:''}];
+  });
+  const updatePeriod=(id,field,val)=>setPeriods(prev=>prev.map(p=>p.id===id?{...p,[field]:val}:p));
+  const movePeriod=(id,dir)=>setPeriods(prev=>{
+    const idx=prev.findIndex(p=>p.id===id);
+    const next=[...prev];
+    const swap=idx+dir;
+    if(swap<0||swap>=next.length) return prev;
+    [next[idx],next[swap]]=[next[swap],next[idx]];
+    return next;
+  });
+
+  // ── フィルター ────────────────────────────────────────────────────────
+  const [selStore,setSelStore]=useState('all');
+  const [excelMode,setExcelMode]=useState('combined'); // 'combined'|'separate'
+
+  // ── UI状態 ────────────────────────────────────────────────────────────
+  const [tab,setTab]=useState('summary');
+  const [followupCutoff,setFollowupCutoff]=useState(()=>{const t=new Date();return t.toISOString().slice(0,10);});
+  const [followupMonth,setFollowupMonth]=useState('2026-05');
+  const [showPrev,setShowPrev]=useState(false);
+  const [showCm,setShowCm]=useState(false);
+  const [showAvgUP,setShowAvgUP]=useState(false);
+  const [showMapper,setShowMapper]=useState(false);
+  const [exporting,setExporting]=useState(false);
+  const [err,setErr]=useState('');
+  const [copyMsg,setCopyMsg]=useState('');
+  const [sharedSaved,setSharedSaved]=useState([]);   // スプシから取得した共有マッピング
+  const [settingsMsg,setSettingsMsg]=useState('');   // 共有設定の状態表示
+  const [metaLoading,setMetaLoading]=useState(false);
+  const [storeLoading,setStoreLoading]=useState(false);
+
+  // ── CSV読み込み ───────────────────────────────────────────────────────
+  const onMeta=useCallback(async f=>{
+    setErr('');
+    setMetaLoading(true);
+    try{const{data,headers,encoding}=await readCsvFile(f);setMetaRaw(data);setMetaHdr(headers);setMetaFile(f.name);setMetaEnc(encoding);setMetaCm(detectColMap(headers,META_PAT));}
+    catch(e){setErr('Meta広告CSVの読み込みに失敗: '+e.message);}
+    finally{setMetaLoading(false);}
+  },[]);
+  const onStore=useCallback(async f=>{
+    setErr('');
+    setStoreLoading(true);
+    try{const{data,headers,encoding}=await readCsvFile(f);setStoreRaw(data);setStoreHdr(headers);setStoreFile(f.name);setStoreEnc(encoding);setStoreCm(detectColMap(headers,STORE_PAT));}
+    catch(e){setErr('店舗CSVの読み込みに失敗: '+e.message);}
+    finally{setStoreLoading(false);}
+  },[]);
+
+  // 平均客単価用CSV（店舗CSV形式・累積加算）
+  // B案: 予約単位の複合キーで重複防止 ＋ mapsのメニューのみ絞り込み
+  const onUnitPriceCsv=useCallback(async f=>{
+    setErr('');
+    try{
+      // Meta広告（maps）に含まれるメニューのみ対象。【】有無の混在に備え両形で判定
+      const adMenus=new Set();
+      for(const m of maps){ if(m.menuName){ adMenus.add(m.menuName); adMenus.add(stripBkt(m.menuName)); } }
+      if(adMenus.size===0){setErr('先にキャンペーンとメニューのマッピングを設定してください（Meta広告のメニューのみ取り込みます）');return;}
+      const{data,headers}=await readCsvFile(f);
+      const cm=detectColMap(headers,STORE_PAT);
+      if(!Object.keys(cm).length){setErr('店舗CSV形式のファイルを使用してください');return;}
+      const rows=parseStoreRows(data,cm);
+      const seen={...avgUPSeen};
+      const accepted=[];
+      let skipDup=0, skipMenu=0;
+      for(const r of rows){
+        if(r.status!=='退店'||!r.billingAmount||!r.storeName||!r.menuName) continue;
+        if(!adMenus.has(r.menuName)&&!adMenus.has(stripBkt(r.menuName))){skipMenu++;continue;}
+        const dk=`${r.storeName}||${r.customerName}||${r.reservationDate?r.reservationDate.getTime():''}||${r.menuName}`;
+        if(seen[dk]){skipDup++;continue;}
+        seen[dk]=true;
+        accepted.push(r);
+      }
+      if(!accepted.length){
+        setErr(`新規に取り込む予約はありませんでした（重複${skipDup}件／対象メニュー外${skipMenu}件をスキップ）`);
+        return;
+      }
+      setAvgUPSeen(seen);
+      setAvgUPRaw(prev=>{
+        const next={...prev};
+        for(const r of accepted){
+          const k=`${r.storeName}|||${r.menuName}`;
+          if(!next[k]) next[k]={s:0,n:0};
+          next[k]={s:next[k].s+r.billingAmount, n:next[k].n+1};
+        }
+        return next;
+      });
+    }catch(e){setErr('客単価CSVの読み込みに失敗: '+e.message);}
+  },[avgUPSeen,maps]);
+
+  useEffect(()=>{if(metaRaw.length>0&&Object.keys(metaCm).length>0)setMetaRows(parseMetaRows(metaRaw,metaCm));},[metaRaw,metaCm]);
+  useEffect(()=>{if(storeRaw.length>0&&Object.keys(storeCm).length>0)setStoreRows(parseStoreRows(storeRaw,storeCm));},[storeRaw,storeCm]);
+
+  // メイン店舗CSVを読み込んだら、そこからも平均客単価を蓄積
+  //  共有モード(URLあり): 対象予約をサーバーにマージ（サーバーが重複除去）→共有単価を反映
+  //  オフライン(URLなし): ローカルに重複防止つきで蓄積
+  useEffect(()=>{
+    if(!storeRows.length) return;
+    const adMenus=new Set();
+    for(const m of maps){ if(m.menuName){ adMenus.add(m.menuName); adMenus.add(stripBkt(m.menuName)); } }
+    if(adMenus.size===0) return;
+    const entries=[];
+    for(const r of storeRows){
+      if(r.status!=='退店'||!r.billingAmount||!r.storeName||!r.menuName) continue;
+      if(!adMenus.has(r.menuName)&&!adMenus.has(stripBkt(r.menuName))) continue;
+      const dk=`${r.storeName}||${r.customerName}||${r.reservationDate?r.reservationDate.getTime():''}||${r.menuName}`;
+      entries.push({dk, store:r.storeName, menu:r.menuName, billing:r.billingAmount});
+    }
+    if(!entries.length) return;
+    if(getSettingsUrl()){
+      (async()=>{
+        try{
+          const res=await postSharedSettings({action:'mergeAvgUP', entries});
+          if(res&&res.ok&&res.avgUP) setAvgUPRaw(res.avgUP);
+        }catch(e){ /* 通信失敗時は次回の読込で再送 */ }
+      })();
+    } else {
+      const seen={...avgUPSeen}; const accepted=[];
+      for(const en of entries){ if(seen[en.dk]) continue; seen[en.dk]=true; accepted.push(en); }
+      if(!accepted.length) return;
+      setAvgUPSeen(seen);
+      setAvgUPRaw(prev=>{
+        const next={...prev};
+        for(const en of accepted){ const k=`${en.store}|||${en.menu}`; if(!next[k]) next[k]={s:0,n:0}; next[k]={s:next[k].s+en.billing, n:next[k].n+1}; }
+        return next;
+      });
+    }
+  },[storeRows,maps,avgUPSeen]);
+
+  useEffect(()=>{
+    if(!storeRows.length) return;
+    const counts={};
+    for(const r of storeRows){
+      if(!r.registrationDate) continue;
+      const ym=`${r.registrationDate.getFullYear()}-${String(r.registrationDate.getMonth()+1).padStart(2,'0')}`;
+      counts[ym]=(counts[ym]||0)+1;
+    }
+    const keys=Object.keys(counts);
+    if(!keys.length) return;
+    setFollowupMonth(keys.reduce((a,b)=>counts[a]>=counts[b]?a:b));
+  },[storeRows]);
+
+  // 店舗CSVの日付範囲を最初の期間にセット（予約登録日時を基準）
+  useEffect(()=>{
+    if(!storeRows.length) return;
+    const dates=storeRows.map(r=>r.registrationDate||r.reservationDate).filter(Boolean);
+    if(!dates.length) return;
+    const min=new Date(Math.min(...dates.map(d=>d.getTime())));
+    const max=new Date(Math.max(...dates.map(d=>d.getTime())));
+    // toISOStringはUTC基準のためローカル時刻で日付文字列を生成
+    const fmt=d=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+    setPeriods(prev=>prev.map((p,i)=>i===0&&!p.start&&!p.end?{...p,start:fmt(min),end:fmt(max)}:p));
+  },[storeRows]);
+
+  // 起動時: 共有設定（マッピング＋単価）をスプシから読み込む
+  useEffect(()=>{
+    if(!getSettingsUrl()) return;
+    (async()=>{
+      try{
+        const s = await fetchSharedSettings();
+        if(s&&s.ok){
+          if(Array.isArray(s.mappings)) setSharedSaved(s.mappings);
+          if(s.avgUP&&typeof s.avgUP==='object') setAvgUPRaw(s.avgUP);
+          setSettingsMsg('共有設定を読み込みました（マッピング'+((s.mappings||[]).length)+'件）');
+        }
+      }catch(e){ setSettingsMsg('共有設定の読み込みに失敗（オフライン？）: '+e.message); }
+    })();
+  },[]);
+
+  useEffect(()=>{
+    if(!metaRows.length&&!storeRows.length) return;
+    // 共有マッピングがあればそれを優先、なければローカル保存分
+    const saved = (sharedSaved&&sharedSaved.length) ? sharedSaved : loadSaved();
+    setMaps(autoMap(metaRows,storeRows,saved));
+  },[metaRows,storeRows,sharedSaved]);
+
+  const stores=useMemo(()=>sortStores([...new Set(storeRows.map(r=>stripBrand(r.storeName)).filter(Boolean))]),[storeRows]);
+  const menus =useMemo(()=>[...new Set(storeRows.map(r=>r.menuName).filter(Boolean))].sort(),[storeRows]);
+
+  // ── 各期間の集計 ──────────────────────────────────────────────────────
+  const aggByPeriod=useMemo(()=>{
+    if(!metaRows.length&&!storeRows.length) return [];
+    return periods.map(p=>({
+      ...p,
+      result: aggregate(metaRows,storeRows,maps,{startDate:p.start,endDate:p.end},avgUP)
+    }));
+  },[metaRows,storeRows,maps,periods,avgUP]);
+
+  const mappedMenuSet=useMemo(()=>{
+    if(!metaRows.length) return null;
+    const s=new Set(maps.filter(m=>m.menuName).map(m=>m.menuName));
+    return s.size>0?s:null;
+  },[maps,metaRows]);
+
+  const activeAggData=useMemo(()=>aggByPeriod.find(a=>a.id===activePId),[aggByPeriod,activePId]);
+
+  // aggregate内でMeta広告メニュー0件行も含む構成になったのでフィルタ不要
+  const filterRows=(rows)=>rows||[];
+
+  const allRows  =useMemo(()=>filterRows(activeAggData?.result?.allRows),[activeAggData,mappedMenuSet]);
+  const storeRows2=useMemo(()=>{
+    let r=filterRows(activeAggData?.result?.storeRows);
+    if(selStore!=='all') r=r.filter(x=>x.storeName===selStore);
+    return r;
+  },[activeAggData,mappedMenuSet,selStore]);
+
+  const activePeriod=useMemo(()=>periods.find(p=>p.id===activePId)||periods[0],[periods,activePId]);
+  const hasData=metaRows.length>0||storeRows.length>0;
+  const dedupCount=activeAggData?.result?.dedupedCount||0;
+
+  // ── Excel出力 ─────────────────────────────────────────────────────────
+  const onExport=async()=>{
+    if(!aggByPeriod.length) return;
+    setExporting(true);
+    try {
+      if(excelMode==='separate') {
+        // ── 期間ごとに別ファイル ─────────────────────────────────────────
+        for(const pd of aggByPeriod) {
+          const sr   = filterRows(pd.result?.storeRows);
+          const pstr = periodStr(pd);
+          const lbl  = periodLabel(pd);
+          const wb   = new ExcelJS.Workbook();
+
+          // ① 店舗シートを先に作り、合計行番号を収集
+          const storeInfos = [];
+          const storeNames = sortStores([...new Set(sr.map(r=>r.storeName).filter(Boolean))]);
+          for(const sn of storeNames){
+            const rs = sr.filter(r=>r.storeName===sn);
+            if(!rs.length) continue;
+            const shName     = safeSheet(sn.replace(/^美容整体\s*/,''));
+            const displayName= sn.replace(/^美容整体LUNOA\s*/,'');
+            const totalRowNum= await addEjSheet(wb, shName, rs, `${sn}  ${pstr}`);
+            const storeTot   = totals(rs); // JS計算値（クロスシート数式の代替）
+            storeInfos.push({sheetName:shName, displayName, totalRowNum, storeTot});
+          }
+
+          // ② 全店舗合計シートを最後に追加（店舗シートの合計行を数式で参照）
+          if(storeInfos.length > 0){
+            const summaryWs = wb.addWorksheet('全店舗合計');
+            summaryWs.columns = SUM_COL_W;
+            summaryWs.views = [{state:'frozen', xSplit:0, ySplit:2}];
+            addSummaryBlock(summaryWs, storeInfos, pstr);
+          }
+
+          const fname=`Meta広告効果分析_${lbl}.xlsx`.replace(/[\/\\:\*\?"<>|]/g,'_').slice(0,60);
+          await ejDownload(wb,fname);
+          await new Promise(r=>setTimeout(r,500));
+        }
+      } else {
+        // ── 1ファイルにまとめる：店舗シート（全期間縦積み）+ 期間別全店舗合計 ──
+        const wb=new ExcelJS.Workbook();
+
+        // 全店舗名を収集
+        const allStoreNames=sortStores([...new Set(
+          aggByPeriod.flatMap(pd=>filterRows(pd.result?.storeRows).map(r=>r.storeName))
+          .filter(Boolean)
+        )]);
+
+        // ① 店舗シートを作り、期間ごとの合計行番号を記録
+        // storeSheetMap: {storeName → {sheetName, periodTotals:[{pstr, totalRowNum}]}}
+        const storeSheetMap={};
+        for(const sn of allStoreNames){
+          const shName=safeSheet(sn.replace(/^美容整体\s*/,''));
+          const storeWs=wb.addWorksheet(shName);
+          storeWs.columns=XL_COLS.map(([,,,,w])=>({width:w}));
+          storeWs.views=[{state:'frozen',xSplit:1,ySplit:0}];
+          storeSheetMap[sn]={sheetName:shName,periodTotals:[]};
+          for(const pd of aggByPeriod){
+            const rs=filterRows(pd.result?.storeRows).filter(r=>r.storeName===sn);
+            const pstr=periodStr(pd);
+            const t=addEjBlock(storeWs,rs,`${sn}  ${pstr}`);
+            storeSheetMap[sn].periodTotals.push({pstr,totalRowNum:t});
+          }
+        }
+
+        // ② 全店舗合計シートを最後に追加（期間ごとのブロックを縦積み）
+        const summaryWs=wb.addWorksheet('全店舗合計');
+        summaryWs.columns=SUM_COL_W;
+        summaryWs.views=[{state:'frozen',xSplit:0,ySplit:0}];
+        aggByPeriod.forEach((pd,pi)=>{
+          const pstr=periodStr(pd);
+          const storeInfos=allStoreNames.map(sn=>{
+            const tn=storeSheetMap[sn].periodTotals[pi]?.totalRowNum;
+            if(!tn) return null;
+            // この期間・この店舗のメニューデータからJS計算値を取得
+            const pdSr=filterRows(pd.result?.storeRows).filter(r=>r.storeName===sn);
+            const storeTot=pdSr.length>0?totals(pdSr):null;
+            return {
+              sheetName:   storeSheetMap[sn].sheetName,
+              displayName: sn.replace(/^美容整体LUNOA\s*/,''),
+              totalRowNum: tn,
+              storeTot,
+            };
+          }).filter(x=>x&&x.storeTot);
+          addSummaryBlock(summaryWs, storeInfos, pstr);
+        });
+
+        const s=periods[0].start.replace(/-/g,''), e=periods[periods.length-1].end.replace(/-/g,'');
+        await ejDownload(wb,`Meta広告効果分析_${s}_${e}.xlsx`);
+      }
+    } catch(e){setErr('Excel出力に失敗: '+e.message); console.error(e);}
+    finally{setExporting(false);}
+  };
+
+  // ── スプシ貼付け用：1シートに全店舗縦積み ─────────────────────────────
+  // ── スプシ連携用: 貼付ブロックをJSON構造で組み立て（Excel出力と同じロジックを複製） ──
+  const buildPasteBlocks = () => {
+    if (!aggByPeriod.length) return [];
+    const fmtYMD = d => d ? `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}` : null;
+    const storeLabel = sn => (sn||'').replace(/^美容整体LUNOA\s*/,'').replace(/^美容整体\s*/,'');
+    // 全店舗合計タブ: 来店率(visitRate=分数)・見込みROAS(expectedRoas=×100)は直接値で持つ（数式化不可の列）
+    const summaryRow = (r, label) => ({store: label!=null?label:r.menu, adSpend:r.adSpend||0, reservations:r.reservations||0,
+      visits:r.visits||0, cancels:r.cancels||0, sales:r.sales||0, expectedSales:r.expectedSales||0,
+      visitRate:(r.visitRate??null), expectedRoas:(r.expectedRoas??null), note:r.note||''});
+    const storeRowOut = (r, stopByMenu) => {
+      const si = stopByMenu ? stopByMenu[r.menu] : null;
+      return {menu:r.menu, adSpend:r.adSpend||0, reservations:r.reservations||0, visits:r.visits||0, cancels:r.cancels||0,
+        noShows:r.noShows||0, sales:r.sales||0, note:r.note||'', avgUPValue:(r.avgUPValue??null),
+        stopped: si?true:false, stopDate: si && si.stopDate ? fmtYMD(si.stopDate) : null};
+    };
+    const buildSS = (rows, stopByMenu) => {
+      const storeNames = sortStores([...new Set(rows.map(r=>r.storeName).filter(Boolean))]);
+      const mkSum = sns => sns.map(sn => {
+        const rs = rows.filter(r=>r.storeName===sn); if(!rs.length) return null;
+        const noteCount = rs.reduce((a,r)=>{const m=r.note?.match(/過去日付の予約 (\d+)件/); return a+(m?parseInt(m[1]):0);},0);
+        return summaryRow({...totals(rs), note: noteCount>0?`過去日付の予約 ${noteCount}件`:''}, storeLabel(sn));
+      }).filter(Boolean);
+      const main = storeNames.filter(sn=>!SUM_SIDE_KW.some(kw=>sn.includes(kw)));
+      const side = storeNames.filter(sn=> SUM_SIDE_KW.some(kw=>sn.includes(kw)));
+      const stores = storeNames.map(sn=>{
+        const rs=rows.filter(r=>r.storeName===sn); if(!rs.length) return null;
+        return {storeLabel: storeLabel(sn), rows: rs.map(r=>storeRowOut(r, stopByMenu))};
+      }).filter(Boolean);
+      return {summary:{main:mkSum(main), side:mkSum(side), total: summaryRow({...totals(rows)}, '全店舗合計')}, stores};
+    };
+
+    const blocks = [];
+    const lastPd = aggByPeriod[aggByPeriod.length-1];
+    const lastStart = lastPd.start ? new Date(lastPd.start) : null;
+    let prevMonthStr = null;
+    if (lastStart && !isNaN(lastStart)) {
+      const pm = new Date(lastStart.getFullYear(), lastStart.getMonth()-1, 1);
+      prevMonthStr = `${pm.getFullYear()}-${String(pm.getMonth()+1).padStart(2,'0')}`;
+    }
+
+    // ── 前月ブロック（案X: 停止装飾なし・右側上書き用） ──
+    if (prevMonthStr) {
+      const prevPd = aggByPeriod.find(pd => { if(!pd.start) return false; const s=new Date(pd.start);
+        return `${s.getFullYear()}-${String(s.getMonth()+1).padStart(2,'0')}` === prevMonthStr; });
+      let prevMetaRows;
+      if (prevPd) { prevMetaRows = filterRows(prevPd.result?.storeRows); }
+      else if (metaRows.length > 0) {
+        const [pmY,pmM] = prevMonthStr.split('-').map(Number);
+        const pmStart = `${pmY}-${String(pmM).padStart(2,'0')}-01`;
+        const pmLastDay = new Date(pmY, pmM, 0).getDate();
+        const pmEnd = `${pmY}-${String(pmM).padStart(2,'0')}-${String(pmLastDay).padStart(2,'0')}`;
+        prevMetaRows = filterRows(aggregate(metaRows, storeRows, maps, {startDate:pmStart, endDate:pmEnd}, avgUP)?.storeRows);
+      } else { prevMetaRows = []; }
+
+      const prevFiltered = storeRows.filter(r => { if(!r.registrationDate||!r.menuName) return false;
+        const ym=`${r.registrationDate.getFullYear()}-${String(r.registrationDate.getMonth()+1).padStart(2,'0')}`; return ym===prevMonthStr; });
+      const prevDeduped = deduplicateRows(prevFiltered);
+      const prevGroupMap = {};
+      for (const r of prevDeduped) { const k=`${r.storeName}|||${r.menuName}`;
+        if(!prevGroupMap[k]) prevGroupMap[k]={storeName:r.storeName, menuName:r.menuName, rows:[]}; prevGroupMap[k].rows.push(r); }
+      const prevCutoff = lastPd.end ? new Date(lastPd.end+'T00:00:00') : new Date(); prevCutoff.setHours(23,59,59,999);
+      const storeOverride = {};
+      for (const [k,g] of Object.entries(prevGroupMap)) {
+        const past = g.rows.filter(r=>r.reservationDate && r.reservationDate<=prevCutoff);
+        const pastUnresolved = past.filter(r=>r.status==='予約');
+        const unresolvedDates = pastUnresolved.map(r=>`${r.reservationDate.getMonth()+1}/${r.reservationDate.getDate()}`)
+          .sort((a,b)=>{const[m1,d1]=a.split('/').map(Number),[m2,d2]=b.split('/').map(Number);return m1!==m2?m1-m2:d1-d2;});
+        storeOverride[k] = { visits: past.filter(r=>r.status==='退店').length, cancels: past.filter(r=>r.status==='キャンセル').length,
+          noShows: g.rows.filter(r=>r.status==='予約'&&(!r.reservationDate||r.reservationDate>prevCutoff)).length,
+          sales: past.filter(r=>r.status==='退店').reduce((s,r)=>s+(r.billingAmount||0),0),
+          note: unresolvedDates.length>0?`過去日付の予約 ${unresolvedDates.length}件（${unresolvedDates.join('・')}）`:'' };
+      }
+      let prevExportRows;
+      if (prevMetaRows.length > 0) {
+        prevExportRows = prevMetaRows.map(r => { const ov=storeOverride[`${r.storeName}|||${r.menu}`];
+          return ov?{...r, visits:ov.visits, cancels:ov.cancels, noShows:ov.noShows, sales:ov.sales, note:ov.note||''}:r; });
+      } else {
+        const adMenuSet = new Set(maps.map(r=>r.menuName).filter(Boolean));
+        prevExportRows = Object.values(prevGroupMap).filter(g=>adMenuSet.size===0||adMenuSet.has(g.menuName)).map(g=>{
+          const ov=storeOverride[`${g.storeName}|||${g.menuName}`]||{}; const strippedMenu=stripBkt(g.menuName);
+          const unitPrice = avgUP[`${g.storeName}|||${g.menuName}`] ?? avgUP[`${g.storeName}|||${strippedMenu}`]
+            ?? avgUP[`|||${g.menuName}`] ?? avgUP[`|||${strippedMenu}`] ?? null;
+          return {menu:strippedMenu, storeName:g.storeName, adSpend:0, reservations:0, visits:ov.visits||0, cancels:ov.cancels||0,
+            noShows:ov.noShows||0, sales:ov.sales||0, note:ov.note||'', avgUPValue:unitPrice}; });
+      }
+      if (prevExportRows.length > 0) {
+        const [py,pm2] = prevMonthStr.split('-').map(Number);
+        const ss = buildSS(prevExportRows, null);
+        blocks.push({kind:'prev', month:prevMonthStr, monthNum:pm2, periodLabel:`${py}年${pm2}月`, ...ss});
+      }
+    }
+
+    // ── 当月（選択期間）ブロック ──
+    for (const pd of aggByPeriod) {
+      if (prevMonthStr && pd.start) { const s=new Date(pd.start);
+        const ym=`${s.getFullYear()}-${String(s.getMonth()+1).padStart(2,'0')}`; if(ym===prevMonthStr) continue; }
+      const rawFiltered = pd.result?.filtered || [];
+      const noteToday = pd.end ? new Date(pd.end+'T00:00:00') : new Date(); noteToday.setHours(23,59,59,999);
+      const noteMap = {};
+      for (const rf of rawFiltered) { if(rf.status==='予約'&&rf.reservationDate&&rf.reservationDate<=noteToday){
+        const nk=`${stripBrand(rf.storeName)}|||${stripBkt(rf.menuName)}`; if(!noteMap[nk]) noteMap[nk]=[];
+        const d=rf.reservationDate; noteMap[nk].push(`${d.getMonth()+1}/${d.getDate()}`); } }
+      const noteSortFn = s => { const[m,d]=s.split('/').map(Number); return m*100+d; };
+      const sr = filterRows(pd.result?.storeRows).map(r => { const dates=noteMap[`${r.storeName}|||${r.menu}`];
+        if(!dates||!dates.length) return {...r, note:''};
+        const sorted=[...dates].sort((a,b)=>noteSortFn(a)-noteSortFn(b));
+        return {...r, note:`過去日付の予約 ${sorted.length}件（${sorted.join('・')}）`}; });
+      if (!sr.length) continue;
+      // 停止判定（当月のみ・基準日=期間終了日）。表示メニュー(strip後)キーに変換
+      const stopRaw = computeStopInfo(metaRows, maps, pd.end);
+      const stopByMenu = {}; for(const [mn,info] of Object.entries(stopRaw)) stopByMenu[stripBkt(mn)] = info;
+      const s = new Date(pd.start); const monthNum = s.getMonth()+1;
+      const month = `${s.getFullYear()}-${String(monthNum).padStart(2,'0')}`;
+      const ss = buildSS(sr, stopByMenu);
+      blocks.push({kind:'current', month, monthNum, periodLabel: periodStr(pd), ...ss});
+    }
+    return blocks;
+  };
+
+  // 管理者: 現在のマッピングを共有スプシに保存（全員に適用）
+  const onSaveMappingsToShared = async () => {
+    if(!getSettingsUrl()){ setSettingsMsg('共有URLが未設定です'); return; }
+    try{
+      const res = await postSharedSettings({action:'saveMappings', mappings: maps});
+      if(res&&res.ok){ setSharedSaved(maps); setSettingsMsg(`マッピングを全員に反映しました（${maps.length}件・${new Date().toLocaleTimeString('ja-JP')}）`); }
+      else setSettingsMsg('保存に失敗: '+((res&&res.error)||'不明'));
+    }catch(e){ setSettingsMsg('保存に失敗（通信エラー）: '+e.message); }
+  };
+
+  const onCopyJson = async () => {
+    if (!aggByPeriod.length) { setErr('先にMeta広告CSVと店舗CSVを読み込んでください'); return; }
+    try {
+      const blocks = buildPasteBlocks();
+      if (!blocks.length) { setErr('出力するデータがありません'); return; }
+      const lastPd = aggByPeriod[aggByPeriod.length-1];
+      const payload = { version:1, generatedAt:new Date().toISOString(), cutoffDate:lastPd?.end||null, blocks };
+      const text = JSON.stringify(payload);
+      await navigator.clipboard.writeText(text);
+      setErr('');
+      setCopyMsg(`JSONをコピーしました（${blocks.length}ブロック / ${text.length.toLocaleString()}文字）。スプシの取込セルに貼り付けて、メニュー「Meta取込 → 実行」を押してください。`);
+    } catch(e) { setErr('JSONのコピーに失敗: '+e.message); }
+  };
+
+  const onExportPaste = async () => {
+    if (!aggByPeriod.length) return;
+    setExporting(true);
+    try {
+      const wb = new ExcelJS.Workbook();
+      const ws = wb.addWorksheet('広告効果');
+      ws.columns = XL_COLS.map(([,,,,w]) => ({width: w}));
+
+      // ── 前月を特定（最後の期間の開始月の1ヶ月前） ────────────────────
+      const lastPd    = aggByPeriod[aggByPeriod.length - 1];
+      const lastStart = lastPd.start ? new Date(lastPd.start) : null;
+      let prevMonthStr = null;
+      if (lastStart && !isNaN(lastStart)) {
+        const pm = new Date(lastStart.getFullYear(), lastStart.getMonth() - 1, 1);
+        prevMonthStr = `${pm.getFullYear()}-${String(pm.getMonth()+1).padStart(2,'0')}`;
+      }
+
+      // ── 前月ブロック ────────────────────────────────────────────────────
+      if (prevMonthStr) {
+        // Meta側データ（広告費・予約数）の取得
+        // まず aggByPeriod に前月期間があるか探す
+        const prevPd = aggByPeriod.find(pd => {
+          if (!pd.start) return false;
+          const s = new Date(pd.start);
+          return `${s.getFullYear()}-${String(s.getMonth()+1).padStart(2,'0')}` === prevMonthStr;
+        });
+        let prevMetaRows;
+        if (prevPd) {
+          // 期間設定あり → そのまま使う
+          prevMetaRows = filterRows(prevPd.result?.storeRows);
+        } else if (metaRows.length > 0) {
+          // 期間設定なし・MetaCSVはある → 前月全体で aggregate を直接実行
+          const [pmY, pmM] = prevMonthStr.split('-').map(Number);
+          const pmStart = `${pmY}-${String(pmM).padStart(2,'0')}-01`;
+          const pmLastDay = new Date(pmY, pmM, 0).getDate();
+          const pmEnd   = `${pmY}-${String(pmM).padStart(2,'0')}-${String(pmLastDay).padStart(2,'0')}`;
+          const prevResult = aggregate(metaRows, storeRows, maps, {startDate: pmStart, endDate: pmEnd}, avgUP);
+          prevMetaRows = filterRows(prevResult?.storeRows);
+        } else {
+          prevMetaRows = [];
+        }
+
+        // 前月の来店数・キャンセル・売上・未来店を全storeRowsから再集計
+        // （前月と今月のすべてのデータを使用 → 予約登録日時が前月のものを対象）
+        const prevFiltered = storeRows.filter(r => {
+          if (!r.registrationDate || !r.menuName) return false;
+          const ym = `${r.registrationDate.getFullYear()}-${String(r.registrationDate.getMonth()+1).padStart(2,'0')}`;
+          return ym === prevMonthStr;
+        });
+        const prevDeduped = deduplicateRows(prevFiltered);
+
+        // storeName×menuName ごとに集計
+        const prevGroupMap = {};
+        for (const r of prevDeduped) {
+          const k = `${r.storeName}|||${r.menuName}`;
+          if (!prevGroupMap[k]) prevGroupMap[k] = { storeName: r.storeName, menuName: r.menuName, rows: [] };
+          prevGroupMap[k].rows.push(r);
+        }
+        // カットオフ = 選択した期間の終了日（最後の期間の末日）
+        const prevCutoff = lastPd.end ? new Date(lastPd.end + 'T00:00:00') : new Date();
+        prevCutoff.setHours(23, 59, 59, 999);
+
+        const storeOverride = {};
+        for (const [k, g] of Object.entries(prevGroupMap)) {
+          const past   = g.rows.filter(r => r.reservationDate && r.reservationDate <= prevCutoff);
+          const future = g.rows.filter(r => r.reservationDate && r.reservationDate >  prevCutoff);
+          const pastUnresolved = past.filter(r => r.status === '予約');
+          const unresolvedDates = pastUnresolved
+            .map(r => `${r.reservationDate.getMonth()+1}/${r.reservationDate.getDate()}`)
+            .sort((a,b)=>{ const [m1,d1]=a.split('/').map(Number),[m2,d2]=b.split('/').map(Number); return m1!==m2?m1-m2:d1-d2; });
+          storeOverride[k] = {
+            visits:  past.filter(r => r.status === '退店').length,
+            cancels: past.filter(r => r.status === 'キャンセル').length,
+            noShows: g.rows.filter(r => r.status === '予約' && (!r.reservationDate || r.reservationDate > prevCutoff)).length,
+            sales:   past.filter(r => r.status === '退店').reduce((s, r) => s + (r.billingAmount||0), 0),
+            note: unresolvedDates.length > 0 ? `過去日付の予約 ${unresolvedDates.length}件（${unresolvedDates.join('・')}）` : '',
+          };
+        }
+
+        // Metaデータに差し替えをマージ → 前月出力行を組み立て
+        let prevExportRows;
+        if (prevMetaRows.length > 0) {
+          // Metaあり：広告費・予約数はそのまま、来店数・キャンセル・売上・未来店を差し替え
+          prevExportRows = prevMetaRows.map(r => {
+            const ov = storeOverride[`${r.storeName}|||${r.menu}`];
+            return ov ? {...r, visits:ov.visits, cancels:ov.cancels, noShows:ov.noShows, sales:ov.sales, note:ov.note||''} : r;
+          });
+        } else {
+          // Metaデータなし → storeデータのみで行を作成（マップ済みメニューでフィルタ）
+          const adMenuSet = new Set(maps.map(r => r.menuName).filter(Boolean));
+          prevExportRows = Object.values(prevGroupMap)
+            .filter(g => adMenuSet.size === 0 || adMenuSet.has(g.menuName))
+            .map(g => {
+              const ov = storeOverride[`${g.storeName}|||${g.menuName}`] || {};
+              // 当月(makeRow)と揃える: メニュー名は【】除去、平均客単価はavgUPから同じフォールバックで引く
+              const strippedMenu = stripBkt(g.menuName);
+              const unitPrice = avgUP[`${g.storeName}|||${g.menuName}`]
+                ?? avgUP[`${g.storeName}|||${strippedMenu}`]
+                ?? avgUP[`|||${g.menuName}`]
+                ?? avgUP[`|||${strippedMenu}`]
+                ?? null;
+              return { menu:strippedMenu, storeName:g.storeName, adSpend:0, reservations:0,
+                visits:ov.visits||0, cancels:ov.cancels||0, noShows:ov.noShows||0, sales:ov.sales||0, note:ov.note||'',
+                avgUPValue:unitPrice };
+            });
+        }
+
+        if (prevExportRows.length > 0) {
+          const [py, pm2] = prevMonthStr.split('-').map(Number);
+          const prevPstr   = `${py}年${pm2}月`;
+          const prevStores = sortStores([...new Set(prevExportRows.map(r => r.storeName).filter(Boolean))]);
+          const prevMain   = prevStores.filter(sn => !SUM_SIDE_KW.some(kw => sn.includes(kw)));
+          const prevSide   = prevStores.filter(sn =>  SUM_SIDE_KW.some(kw => sn.includes(kw)));
+          const mkSumRows  = (sns, rows) => sns.map(sn => {
+            const rs = rows.filter(r => r.storeName === sn);
+            if (!rs.length) return null;
+            const noteCount = rs.reduce((acc, r) => {
+              const m = r.note?.match(/過去日付の予約 (\d+)件/);
+              return acc + (m ? parseInt(m[1]) : 0);
+            }, 0);
+            return {...totals(rs), menu: sn.replace(/^美容整体LUNOA\s*/,'').replace(/^美容整体\s*/,''),
+              note: noteCount > 0 ? `過去日付の予約 ${noteCount}件` : ''};
+          }).filter(Boolean);
+
+          // 全店舗合計ブロック（9列・熊本右）
+          const prevTot = totals(prevExportRows);
+          addPasteSummaryBlock(ws, mkSumRows(prevMain, prevExportRows), mkSumRows(prevSide, prevExportRows), prevTot, `全店舗合計  ${prevPstr}（前月）`);
+
+          // 各店舗ブロック（前月）
+          for (const sn of prevStores) {
+            const rs = prevExportRows.filter(r => r.storeName === sn);
+            if (!rs.length) continue;
+            addEjBlock(ws, rs, `${sn}  ${prevPstr}（前月）`);
+          }
+        }
+      }
+
+      // ── 選択期間ブロック（前月と重なる期間はスキップ済み） ──────────────
+      for (const pd of aggByPeriod) {
+        // 前月として出力済みの期間はスキップ
+        if (prevMonthStr && pd.start) {
+          const s = new Date(pd.start);
+          const ym = `${s.getFullYear()}-${String(s.getMonth()+1).padStart(2,'0')}`;
+          if (ym === prevMonthStr) continue;
+        }
+        // 当期間の各行に「過去日付で未更新の予約」ノートを付与
+        const rawFiltered = pd.result?.filtered || [];
+        const noteToday = pd.end ? new Date(pd.end + 'T00:00:00') : new Date();
+        noteToday.setHours(23,59,59,999);
+        const noteMap = {};
+        for (const rf of rawFiltered) {
+          if (rf.status === '予約' && rf.reservationDate && rf.reservationDate <= noteToday) {
+            const nk = `${stripBrand(rf.storeName)}|||${stripBkt(rf.menuName)}`;
+            if (!noteMap[nk]) noteMap[nk] = [];
+            const d = rf.reservationDate;
+            noteMap[nk].push(`${d.getMonth()+1}/${d.getDate()}`);
+          }
+        }
+        const noteSortFn = s => { const [m,d]=s.split('/').map(Number); return m*100+d; };
+        const sr = filterRows(pd.result?.storeRows).map(r => {
+          const dates = noteMap[`${r.storeName}|||${r.menu}`];
+          if (!dates || !dates.length) return {...r, note: ''};
+          const sorted = [...dates].sort((a,b)=>noteSortFn(a)-noteSortFn(b));
+          return {...r, note: `過去日付の予約 ${sorted.length}件（${sorted.join('・')}）`};
+        });
+        if (!sr.length) continue;
+        const pstr = periodStr(pd);
+
+        // 固定順でソート
+        const allStoreNames = sortStores([...new Set(sr.map(r => r.storeName).filter(Boolean))]);
+        const mainSns = allStoreNames.filter(sn => !SUM_SIDE_KW.some(kw => sn.includes(kw)));
+        const sideSns = allStoreNames.filter(sn =>  SUM_SIDE_KW.some(kw => sn.includes(kw)));
+        const mkSR    = sns => sns.map(sn => {
+          const rs = sr.filter(r => r.storeName === sn);
+          if (!rs.length) return null;
+          const noteCount = rs.reduce((acc, r) => {
+            const m = r.note?.match(/過去日付の予約 (\d+)件/);
+            return acc + (m ? parseInt(m[1]) : 0);
+          }, 0);
+          return {...totals(rs), menu: sn.replace(/^美容整体LUNOA\s*/, '').replace(/^美容整体\s*/, ''),
+            note: noteCount > 0 ? `過去日付の予約 ${noteCount}件` : ''};
+        }).filter(Boolean);
+
+        // ① 全店舗合計ブロック（9列・熊本右）
+        addPasteSummaryBlock(ws, mkSR(mainSns), mkSR(sideSns), totals(sr), `全店舗合計  ${pstr}`);
+
+        // ② 各店舗ブロックを縦に並べる（渋谷→梅田→三宮→熊本順）
+        for (const sn of allStoreNames) {
+          const rs = sr.filter(r => r.storeName === sn);
+          if (!rs.length) continue;
+          addEjBlock(ws, rs, `${sn}  ${pstr}`);
+        }
+      }
+
+      const s = periods[0].start.replace(/-/g,'');
+      const e = periods[periods.length-1].end.replace(/-/g,'');
+      await ejDownload(wb, `Meta広告効果分析_貼付用_${s}_${e}.xlsx`);
+    } catch(e) { setErr('Excel出力に失敗: ' + e.message); console.error(e); }
+    finally { setExporting(false); }
+  };
+
+  const onExportFollowup = async () => {
+    setExporting(true);
+    try {
+      const tableData = computeFollowupData(storeRows, maps, followupMonth, followupCutoff);
+      if (!tableData.length) { setErr('出力するデータがありません'); return; }
+
+      const headerStr = `対象月: ${followupMonth}　集計基準日: ${followupCutoff}`;
+      const wb = new ExcelJS.Workbook();
+
+      // ① 全店舗合計シートを先に追加（先頭に表示させるため）
+      const summaryWs = wb.addWorksheet('全店舗合計');
+      summaryWs.columns = FL_SUM_COL_W;
+
+      // ② 店舗別にグループ化して各シートを作成・storeInfos 収集
+      const byStore = new Map();
+      tableData.forEach(r => {
+        if (!byStore.has(r.storeName)) byStore.set(r.storeName, []);
+        byStore.get(r.storeName).push(r);
+      });
+
+      const storeInfos = [];
+      byStore.forEach((rows, storeName) => {
+        const sheetName = safeSheet(storeName);
+        const ws = wb.addWorksheet(sheetName);
+        ws.columns = FL_COLS.map(([,,,,w]) => ({width: w}));
+        const totalRowNum = addFollowupBlock(ws, rows, headerStr);
+        if (totalRowNum != null) {
+          storeInfos.push({sheetName, displayName: storeName, totalRowNum});
+        }
+      });
+
+      // ③ storeInfos が揃ってから全店舗合計シートに書き込む
+      addFollowupSummaryBlock(summaryWs, storeInfos, headerStr);
+
+      await ejDownload(wb, `フォローアップ_${followupMonth}_${followupCutoff}.xlsx`);
+    } catch(e) { setErr('フォローアップExcel出力に失敗: '+e.message); console.error(e); }
+    finally { setExporting(false); }
+  };
+
+  const Tab=({id,lbl})=>(
+    <button onClick={()=>setTab(id)} className={`tab-btn ${tab===id?'active':'inactive'}`}>{lbl}</button>
+  );
+
+  return (
+    <div className="min-h-screen" style={{background:'#f3f4f6'}}>
+      {/* ヘッダー */}
+      <div className="text-white px-6 py-4 shadow-md" style={{background:'#1a3d6b'}}>
+        <div className="max-w-screen-xl mx-auto flex items-center justify-between">
+          <div>
+            <h1 className="text-xl font-bold">📊 Meta広告効果分析ツール</h1>
+            <p className="text-xs mt-0.5" style={{opacity:.65}}>Meta広告 × 店舗予約データ 統合分析 | ブラウザ完結・データ外部送信なし</p>
+          </div>
+          <div className="text-xs" style={{opacity:.5}}>v2.0</div>
+        </div>
+      </div>
+
+      <div className="max-w-screen-xl mx-auto px-4 py-5 space-y-4">
+        {/* エラー */}
+        {err&&<div className="bg-red-50 border border-red-300 text-red-700 px-4 py-3 rounded-lg text-sm flex justify-between">
+          <span>❌ {err}</span><button onClick={()=>setErr('')}>✕</button>
+        </div>}
+
+        {/* ① アップロード */}
+        <div className="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
+          <div className="px-5 py-3 text-white font-semibold text-sm" style={{background:'#1a3d6b'}}>① CSVアップロード</div>
+          <div className="p-5">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <DropZone label="Meta広告 CSV" onFile={onMeta} fileName={metaFile} encoding={metaEnc} color="blue" loading={metaLoading}/>
+              <DropZone label="店舗予約 CSV" onFile={onStore} fileName={storeFile} encoding={storeEnc} color="orange" loading={storeLoading}/>
+            </div>
+            <div className="mt-2 text-xs text-gray-400 flex gap-4">
+              <span>✅ UTF-8 / Shift-JIS / CP932 自動判別</span>
+              <span>✅ ドラッグ&ドロップ対応</span>
+            </div>
+            {(metaRaw.length>0||storeRaw.length>0)&&(
+              <div className="mt-3">
+                <button onClick={()=>setShowPrev(v=>!v)} className="text-sm text-blue-600 underline">
+                  {showPrev?'▲ プレビューを閉じる':'▼ CSVプレビューを表示'}
+                </button>
+                {showPrev&&<div className="mt-3 space-y-3">
+                  {metaRaw.length>0&&<CsvPreview rows={metaRaw} headers={metaHdr} title={`Meta広告CSV (${metaRaw.length}行)`}/>}
+                  {storeRaw.length>0&&<CsvPreview rows={storeRaw} headers={storeHdr} title={`店舗CSV (${storeRaw.length}行)`}/>}
+                </div>}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* ② 列マッピング */}
+        {(metaHdr.length>0||storeHdr.length>0)&&(
+          <div className="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
+            <div className="px-5 py-3 text-white font-semibold text-sm flex justify-between" style={{background:'#1a3d6b'}}>
+              <span>② 列マッピング確認</span>
+              <button onClick={()=>setShowCm(v=>!v)} className="text-xs opacity-80 hover:opacity-100">{showCm?'▲ 閉じる':'▼ 開く'}</button>
+            </div>
+            {showCm
+              ? <div className="p-5 grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {metaHdr.length>0&&<ColMapEditor title="Meta広告CSV" colMap={metaCm} setColMap={setMetaCm} headers={metaHdr} labels={META_LABELS}/>}
+                  {storeHdr.length>0&&<ColMapEditor title="店舗CSV" colMap={storeCm} setColMap={setStoreCm} headers={storeHdr} labels={STORE_LABELS}/>}
+                </div>
+              : <div className="px-5 py-2 text-xs text-gray-400">
+                  {Object.keys(metaCm).length>0?`Meta: ${Object.keys(metaCm).length}列検出`:'Meta: 未ロード'}{' | '}
+                  {Object.keys(storeCm).length>0?`店舗: ${Object.keys(storeCm).length}列検出`:'店舗: 未ロード'}
+                </div>
+            }
+          </div>
+        )}
+
+        {/* ③ 集計条件 */}
+        <div className="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
+          <div className="px-5 py-3 text-white font-semibold text-sm" style={{background:'#1a3d6b'}}>③ 集計条件・広告紐づけ</div>
+          <div className="p-5 space-y-5">
+
+            {/* 重複除去バナー */}
+            {dedupCount>0&&(
+              <div className="text-xs bg-amber-50 border border-amber-300 text-amber-800 px-3 py-2 rounded flex items-center gap-2">
+                <span>🔄</span>
+                <span>予約変更による重複を <strong>{dedupCount}件</strong> 除去しました（退店優先で集計）</span>
+              </div>
+            )}
+
+            {/* 複数期間設定 */}
+            <div>
+              <div className="flex items-center justify-between mb-2">
+                <div className="text-sm font-semibold text-gray-700">📅 集計期間（予約登録日時を基準・複数設定可）</div>
+                <button onClick={addPeriod}
+                  className="text-xs px-3 py-1.5 rounded font-semibold text-white"
+                  style={{background:'#1a3d6b'}}>
+                  ＋ 期間を追加
+                </button>
+              </div>
+              <div className="space-y-2">
+                {periods.map((p,idx)=>(
+                  <div key={p.id}
+                    className={`flex flex-wrap gap-2 items-center p-3 rounded-lg border-2 cursor-pointer ${p.id===activePId?'border-blue-500 bg-blue-50':'border-gray-200 bg-gray-50 hover:border-blue-300'}`}
+                    onClick={()=>setActivePId(p.id)}>
+                    <div className="flex items-center gap-1.5">
+                      <div className={`w-3 h-3 rounded-full ${p.id===activePId?'bg-blue-500':'bg-gray-300'}`}/>
+                      <span className="text-xs font-semibold text-gray-500">期間{idx+1}</span>
+                    </div>
+                    <input type="text" placeholder="ラベル（例：5月前半）"
+                      value={p.label} onChange={e=>updatePeriod(p.id,'label',e.target.value)}
+                      onClick={e=>e.stopPropagation()}
+                      className="border border-gray-300 rounded px-2 py-1 text-xs w-32 bg-white"/>
+                    <input type="date" value={p.start} onChange={e=>updatePeriod(p.id,'start',e.target.value)}
+                      onClick={e=>e.stopPropagation()}
+                      className="border border-gray-300 rounded px-2 py-1 text-sm bg-white"/>
+                    <span className="text-gray-400 text-sm">〜</span>
+                    <input type="date" value={p.end} onChange={e=>updatePeriod(p.id,'end',e.target.value)}
+                      onClick={e=>e.stopPropagation()}
+                      className="border border-gray-300 rounded px-2 py-1 text-sm bg-white"/>
+                    {activeAggData&&p.id===activePId&&p.result&&(
+                      <span className="text-xs text-blue-600 font-medium ml-1">
+                        ← 表示中
+                      </span>
+                    )}
+                    {periods.length>1&&(
+                      <div className="ml-auto flex items-center gap-0.5">
+                        {/* 並び替えボタン */}
+                        <button onClick={e=>{e.stopPropagation();movePeriod(p.id,-1);}}
+                          disabled={idx===0}
+                          className="text-gray-400 hover:text-blue-600 disabled:opacity-20 px-1 text-sm leading-none"
+                          title="上へ">▲</button>
+                        <button onClick={e=>{e.stopPropagation();movePeriod(p.id,1);}}
+                          disabled={idx===periods.length-1}
+                          className="text-gray-400 hover:text-blue-600 disabled:opacity-20 px-1 text-sm leading-none"
+                          title="下へ">▼</button>
+                        <button onClick={e=>{e.stopPropagation();removePeriod(p.id);}}
+                          className="text-red-400 hover:text-red-600 text-sm font-bold px-1 ml-1">✕</button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* 店舗フィルター */}
+            <div className="flex flex-wrap gap-4 items-end">
+              <div>
+                <label className="block text-xs font-medium text-gray-500 mb-1">店舗フィルター（表示のみ）</label>
+                <select value={selStore} onChange={e=>setSelStore(e.target.value)}
+                  className="border border-gray-300 rounded px-3 py-1.5 text-sm bg-white min-w-48">
+                  <option value="all">全店舗</option>
+                  {stores.map(s=><option key={s} value={s}>{s}</option>)}
+                </select>
+              </div>
+            </div>
+
+            {/* 広告紐づけ */}
+            {maps.length>0&&(
+              <div>
+                <button onClick={()=>setShowMapper(v=>!v)}
+                  className="text-sm font-medium px-4 py-2 rounded border border-blue-300 text-blue-700 hover:bg-blue-50">
+                  {showMapper?`▲ 広告紐づけを閉じる`:`▼ 広告紐づけ設定（${maps.length}件）`}
+                </button>
+                {showMapper&&<div className="mt-3">
+                  {mappedMenuSet&&<div className="mb-2 text-xs text-blue-700 bg-blue-50 px-3 py-1.5 rounded">
+                    📌 集計対象メニュー（{mappedMenuSet.size}件）: {[...mappedMenuSet].join('、')}
+                  </div>}
+                  <div className="mb-2 flex items-center gap-3 flex-wrap">
+                    <button onClick={onSaveMappingsToShared} disabled={!maps.length}
+                      className="text-sm font-semibold px-4 py-2 rounded text-white shadow"
+                      style={{background:!maps.length?'#9ca3af':'#7c3aed'}}>
+                      📢 マッピングを全員に反映（保存）
+                    </button>
+                    <span className="text-xs text-gray-400">管理者用: 現在のマッピングを共有スプシに保存し、全員に適用します</span>
+                  </div>
+                  {settingsMsg&&<div className="mb-2 text-xs text-purple-700 bg-purple-50 border border-purple-200 rounded px-3 py-1.5">{settingsMsg}</div>}
+                  <CampaignMapper maps={maps} setMaps={setMaps} stores={stores} menus={menus}/>
+                </div>}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* ④ 集計結果 */}
+        {hasData&&(
+          <div className="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
+            {/* 期間タブ */}
+            <div style={{background:'#1a3d6b'}}>
+              <div className="flex gap-1 px-4 pt-2 overflow-x-auto">
+                {periods.map((p,idx)=>(
+                  <button key={p.id} onClick={()=>{setActivePId(p.id);}}
+                    className={`tab-btn whitespace-nowrap text-xs ${p.id===activePId?'active':'inactive'}`}>
+                    {p.label||`期間${idx+1}`}
+                    <span className="ml-1 opacity-70">({periodStr(p)})</span>
+                  </button>
+                ))}
+              </div>
+              <div className="flex gap-1 px-4 pt-1 pb-0">
+                <Tab id="summary" lbl="📋 全店舗合計"/>
+                <Tab id="store"   lbl="🏪 店舗別"/>
+                <Tab id="charts"  lbl="📊 グラフ"/>
+                <Tab id="cmts"    lbl="💡 改善コメント"/>
+                <Tab id="followup" lbl="📅 フォローアップ"/>
+              </div>
+            </div>
+            <div className="p-5">
+              {tab==='summary'&&<DataTable rows={allRows} showStore={false} period={periodStr(activePeriod)}/>}
+              {tab==='store'  &&<DataTable rows={storeRows2} showStore={true} period={`${selStore==='all'?'全店舗':selStore} | ${periodStr(activePeriod)}`}/>}
+              {tab==='charts' &&<Charts rows={allRows}/>}
+              {tab==='cmts'   &&<AiComments rows={allRows}/>}
+              {tab==='followup'&&<FollowupTable storeRows={storeRows} metaRows={maps}
+                targetMonth={followupMonth} setTargetMonth={setFollowupMonth}
+                cutoffDate={followupCutoff} setCutoffDate={setFollowupCutoff}/>}
+            </div>
+          </div>
+        )}
+
+        {/* 平均客単価設定 */}
+        {hasData&&(
+          <div className="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
+            <button
+              className="w-full px-5 py-3 text-left font-semibold text-sm flex justify-between items-center"
+              style={{background:'#1a3d6b',color:'#fff'}}
+              onClick={()=>setShowAvgUP(v=>!v)}>
+              <span>⚙ 平均客単価設定（見込み売上の計算に使用）</span>
+              <span>{showAvgUP?'▲':'▼'}</span>
+            </button>
+            {showAvgUP&&(
+              <div className="p-5 space-y-4">
+                <div className="flex gap-3 items-center flex-wrap">
+                  <label className="text-sm font-semibold text-gray-700">店舗CSVを追加読み込み（来店データを累積）：</label>
+                  <label className="cursor-pointer px-4 py-2 rounded-lg text-white text-sm font-semibold shadow"
+                    style={{background:'#1a6b2a'}}>
+                    📂 CSVを選択
+                    <input type="file" accept=".csv" className="hidden"
+                      onChange={e=>{if(e.target.files[0]){onUnitPriceCsv(e.target.files[0]);e.target.value='';}}}/>
+                  </label>
+                  <button
+                    className="px-4 py-2 rounded-lg text-sm font-semibold border border-red-300 text-red-600 hover:bg-red-50"
+                    onClick={()=>{if(window.confirm('蓄積データをすべてリセットしますか？')){setAvgUPRaw({});setAvgUPSeen({});}}}>
+                    🗑 リセット
+                  </button>
+                </div>
+                <div className="text-xs text-gray-400">Meta広告のマッピングにあるメニューのみ取り込みます。取込済みの予約（店舗×顧客×予約日時×メニュー）は自動でスキップされるため、同じCSVや複数月の重複を読み込んでも二重加算されません。</div>
+                {Object.keys(avgUPRaw).length===0?(
+                  <div className="text-sm text-gray-400 py-4 text-center border border-dashed border-gray-200 rounded-lg">
+                    データなし。店舗CSVをアップロードすると来店データから平均客単価を自動計算します。
+                  </div>
+                ):(
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-sm border-collapse">
+                      <thead>
+                        <tr style={{background:'#1a3d6b',color:'#fff'}}>
+                          <th className="px-3 py-2 text-left font-semibold">店舗</th>
+                          <th className="px-3 py-2 text-left font-semibold">メニュー</th>
+                          <th className="px-3 py-2 text-right font-semibold">来店数</th>
+                          <th className="px-3 py-2 text-right font-semibold">平均客単価（編集可）</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {Object.entries(avgUPRaw)
+                          .sort(([a],[b])=>a.localeCompare(b,'ja'))
+                          .map(([k,v],i)=>{
+                            const [sn,mn]=k.split('|||');
+                            const avg=v.n>0?Math.round(v.s/v.n):0;
+                            return(
+                              <tr key={k} style={{background:i%2===0?'#fff':'#f8f9ff'}}>
+                                <td className="px-3 py-1.5 border-b border-gray-100">{stripBrand(sn)||'（全店舗）'}</td>
+                                <td className="px-3 py-1.5 border-b border-gray-100">{stripBkt(mn)}</td>
+                                <td className="px-3 py-1.5 border-b border-gray-100 text-right text-gray-500">{v.n}</td>
+                                <td className="px-3 py-1.5 border-b border-gray-100 text-right">
+                                  ¥<input
+                                    key={k+avg}
+                                    type="text"
+                                    defaultValue={avg.toLocaleString('ja-JP')}
+                                    className="w-24 text-right border border-gray-200 rounded px-1 py-0.5 text-sm"
+                                    onBlur={e=>{
+                                      const num=parseInt((e.target.value||'').replace(/,/g,''),10);
+                                      if(!isNaN(num)&&num>0&&num!==avg)
+                                        setAvgUPRaw(prev=>({...prev,[k]:{s:num,n:1}}));
+                                    }}
+                                  />
+                                </td>
+                              </tr>
+                            );
+                          })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ⑤ エクスポート */}
+        {hasData&&(
+          <div className="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
+            <div className="px-5 py-3 text-white font-semibold text-sm" style={{background:'#1a3d6b'}}>④ エクスポート</div>
+            <div className="p-5 space-y-3">
+              {/* 出力方法選択 */}
+              <div>
+                <div className="text-xs font-semibold text-gray-600 mb-2">出力方法</div>
+                <div className="flex flex-wrap gap-3">
+                  {[
+                    {val:'combined', icon:'📋', lbl:'1つのファイルにまとめる', desc:'全期間を1つのExcelに（期間ごとのシートで整理）'},
+                    {val:'separate', icon:'📂', lbl:'期間ごとに別ファイル',    desc:'期間の数だけExcelファイルを個別に出力'},
+                  ].map(o=>(
+                    <label key={o.val} className={`flex items-start gap-3 p-3 rounded-lg border-2 cursor-pointer ${excelMode===o.val?'border-blue-500 bg-blue-50':'border-gray-200 hover:border-blue-300'}`}>
+                      <input type="radio" name="excelMode" value={o.val} checked={excelMode===o.val} onChange={()=>setExcelMode(o.val)} className="mt-0.5"/>
+                      <div>
+                        <div className="text-sm font-semibold">{o.icon} {o.lbl}</div>
+                        <div className="text-xs text-gray-400 mt-0.5">{o.desc}</div>
+                      </div>
+                    </label>
+                  ))}
+                </div>
+              </div>
+              <div className="flex gap-3 items-center flex-wrap">
+                <button onClick={onExport} disabled={exporting}
+                  className="flex items-center gap-2 px-5 py-2.5 rounded-lg text-white font-semibold text-sm shadow"
+                  style={{background:exporting?'#9ca3af':'#1a6b2a'}}>
+                  {exporting?'⏳ 出力中...':'📥 Excel出力 (.xlsx)'}
+                </button>
+                <div className="text-xs text-gray-400">
+                  {excelMode==='combined'
+                    ? `${periods.length}期間 × 全店舗合計＋店舗別 → 1ファイル`
+                    : `${periods.length}期間 → ${periods.length}ファイル（それぞれ全店舗合計＋店舗別シート）`}
+                </div>
+              </div>
+              <div className="border-t border-gray-200 pt-3">
+                <div className="text-xs font-semibold text-gray-600 mb-2">スプシ貼付け用出力</div>
+                <div className="flex gap-3 items-center flex-wrap">
+                  <button onClick={onExportPaste} disabled={exporting||!aggByPeriod.length}
+                    className="flex items-center gap-2 px-5 py-2.5 rounded-lg text-white font-semibold text-sm shadow"
+                    style={{background:(exporting||!aggByPeriod.length)?'#9ca3af':'#1a6b2a'}}>
+                    {exporting?'⏳ 出力中...':'📋 スプシ貼付け用 (.xlsx)'}
+                  </button>
+                  <button onClick={onCopyJson} disabled={!aggByPeriod.length}
+                    className="flex items-center gap-2 px-5 py-2.5 rounded-lg text-white font-semibold text-sm shadow"
+                    style={{background:(!aggByPeriod.length)?'#9ca3af':'#1a3d6b'}}>
+                    🔗 スプシに書き込む（JSONをコピー）
+                  </button>
+                  <span className="text-xs text-gray-400">1シートに全店舗縦並べ（全店舗合計→渋谷→梅田→三宮→熊本）</span>
+                </div>
+                {copyMsg&&<div className="mt-2 text-xs text-green-700 bg-green-50 border border-green-200 rounded px-3 py-2">{copyMsg}</div>}
+              </div>
+              <div className="border-t border-gray-200 pt-3">
+                <div className="text-xs font-semibold text-gray-600 mb-2">フォローアップ出力</div>
+                <div className="flex gap-3 items-center flex-wrap">
+                  <button onClick={onExportFollowup} disabled={exporting}
+                    className="flex items-center gap-2 px-5 py-2.5 rounded-lg text-white font-semibold text-sm shadow"
+                    style={{background:exporting?'#9ca3af':'#1a6b2a'}}>
+                    {exporting?'⏳ 出力中...':'📥 フォローアップ出力 (.xlsx)'}
+                  </button>
+                  <span className="text-xs text-gray-400">対象月: {followupMonth}　集計基準日: {followupCutoff}　（フォローアップタブの設定を使用）</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* 初期状態 */}
+        {!hasData&&(
+          <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-12 text-center">
+            <div className="text-5xl mb-4">📂</div>
+            <div className="text-gray-600 text-lg font-medium mb-2">CSVをアップロードして分析を開始</div>
+            <div className="text-gray-400 text-sm">Meta広告CSVと店舗予約CSVをアップロードすると<br/>広告効果の集計表・グラフが自動生成されます</div>
+          </div>
+        )}
+      </div>
+      <div className="text-center text-xs text-gray-400 py-6">Meta広告効果分析ツール | ブラウザ完結 | データ外部送信なし</div>
+    </div>
+  );
+}
+
+// Babelコンパイル完了後にローディング画面を非表示
+document.getElementById('loading').style.display='none';
+ReactDOM.createRoot(document.getElementById('root')).render(<App/>);
+</script>
+</body>
+</html>
